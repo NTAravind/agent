@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 import { SENSITIVE_TOOLS } from "@/lib/approvals";
+import {
+  startBackgroundRun,
+  type BackgroundRunResult,
+} from "@/lib/agent/background-runs";
 import { fetchPage, webSearch } from "@/lib/tools/web";
 import {
   getNote,
@@ -71,6 +75,7 @@ export const CREATION_SHAPED_TOOLS = new Set([
   "create_task",
   "create_event",
   "create_routine",
+  "start_background_run",
 ]);
 
 /** True for the internal tools that create a row. */
@@ -296,6 +301,17 @@ export const declarations = {
     description: ROUTINE_TOOL_DESCRIPTIONS.delete_routine,
     inputSchema: z.object({ id: z.string().uuid() }),
   },
+  start_background_run: {
+    description:
+      "Start durable background work: creates a work task and a durable run that keeps going after this reply and posts its result back into this conversation. Use it when the user asks for something long-running, or when the work should continue in the background. Returns the task id.",
+    inputSchema: z.object({
+      goal: z
+        .string()
+        .min(3)
+        .max(4000)
+        .describe("What the background task should achieve, stated on its own."),
+    }),
+  },
 } as const;
 
 export type ToolName = keyof typeof declarations;
@@ -305,12 +321,24 @@ export function isSensitive(name: string): boolean {
 }
 
 /**
+ * The collaborators a tool call may need (injected in the unit tests).
+ *
+ * The tool executes the *service*, never the storage: the model-facing tool
+ * layer has no business writing rows.
+ */
+export type ToolExecDeps = {
+  /** The background-run service (checklist 3.10). */
+  startBackgroundRun?: typeof startBackgroundRun;
+};
+
+/**
  * Executes one approved tool call. Thrown errors become tool errors the LLM
  * can react to (self-correction), not graph failures.
  */
 export async function executeToolCall(
   call: ToolCallInfo,
   context: { userId: string; runId: string },
+  deps: ToolExecDeps = {},
 ): Promise<unknown> {
   const name = call.name as ToolName;
   const args = call.args ?? {};
@@ -825,6 +853,34 @@ export async function executeToolCall(
         agentId: routineContext.agentId,
         timeZone: routineContext.timeZone,
       });
+    }
+
+    // --- Background work (Phase 3A) -----------------------------------------
+    // The model proposes the goal; the server owns the identity (the calling
+    // run's Bot and conversation) and the durability (the task + the run).
+
+    case "start_background_run": {
+      const parsed = z
+        .object({ goal: z.string().min(3).max(4000) })
+        .parse(args);
+      const start = deps.startBackgroundRun ?? startBackgroundRun;
+      const result: BackgroundRunResult = await start({
+        userId: context.userId,
+        callerRunId: context.runId,
+        // The tool-call id is the client request id: a replay of the same
+        // call returns the same task instead of a duplicate.
+        clientRequestId: call.id,
+        goal: parsed.goal,
+      });
+      if (!result.ok) return { failed: true, error: result.error };
+      return {
+        started: true,
+        taskId: result.taskId,
+        runId: result.runId,
+        replayed: result.replayed,
+        message:
+          "Started in the background — the result will be posted in this conversation when it finishes.",
+      };
     }
 
     default:

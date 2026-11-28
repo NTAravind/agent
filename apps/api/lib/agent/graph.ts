@@ -55,7 +55,7 @@ import {
 import { approvalExecutionKey, approvalInputDigest } from "@/lib/approval-digest";
 import { loadMcpToolsForRun, type McpToolRuntime } from "@/lib/mcp/tools-loader";
 import { loadSkillIndexForRun, narrowToolSet } from "@/lib/skills/load";
-import { filterByCeiling, partitionByCeiling } from "@/lib/policy/tools";
+import { filterByCeiling, partitionByPolicy, CHILD_FORBIDDEN_TOOLS } from "@/lib/policy/tools";
 import { currentTimeContext, DEFAULT_TIMEZONE } from "@/lib/routines/schedule";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { generateTextWithFallback } from "@/lib/models/generate";
@@ -248,15 +248,24 @@ export async function generateObjectWithFallback<SCHEMA extends ZodType>(options
   return result;
 }
 
-/** Converts declarations into non-executing AI SDK tools (calls come back to us). */
-function declarationTools(
+/**
+ * Converts declarations into non-executing AI SDK tools (calls come back to us).
+ *
+ * Exported for the unit tests: the forbidden-tool rule (a delegated child
+ * never sees `start_background_run`) is a contract worth pinning down.
+ */
+export function declarationTools(
   mcp?: McpToolRuntime | null,
   group?: GroupToolContext,
+  /** Tools this run may never call (a delegated child may not start work). */
+  forbidden: readonly string[] = [],
 ): Record<string, Tool> {
   const tools: Record<string, Tool> = {};
-  const builtinNames = group
-    ? filterPrivateTools(Object.keys(declarations), group.privateAllowed)
-    : Object.keys(declarations);
+  const builtinNames = (
+    group
+      ? filterPrivateTools(Object.keys(declarations), group.privateAllowed)
+      : Object.keys(declarations)
+  ).filter((name) => !forbidden.includes(name));
   for (const name of builtinNames) {
     const declaration = declarations[name as keyof typeof declarations];
     tools[name] = tool({
@@ -301,6 +310,12 @@ type GraphDeps = {
    * gate — the child can never widen what it was given.
    */
   ceiling?: string[] | null;
+  /**
+   * The tools this run may never call (Phase 3A). A delegated child may not
+   * start background work: it would grow a tree outside the bounded
+   * delegation. The rule is the server's, and the gate enforces it.
+   */
+  forbiddenTools?: readonly string[];
   /** Progressive-disclosure skill index for this agent (name + description lines). */
   skillIndex?: string;
   /** The user's timezone — relative dates resolve against it (Phase 10). */
@@ -312,7 +327,8 @@ type GraphDeps = {
 function buildGraph(deps: GraphDeps) {
   const { runId, userId, usage, mcp, approvalMode = "gate" } = deps;
   const ceiling = deps.ceiling ?? null;
-  const tools = declarationTools(mcp, deps.group);
+  const forbiddenTools = deps.forbiddenTools ?? [];
+  const tools = declarationTools(mcp, deps.group, forbiddenTools);
   // The group tools that are attached to this turn. They survive the late
   // round heuristic and any skill narrowing — a member turn must always be
   // able to hand off, consult or post progress.
@@ -538,10 +554,24 @@ function buildGraph(deps: GraphDeps) {
     /** Approval ids already granted in this round — one decision, one call. */
     const granted = new Set<string>();
 
-    // The delegation ceiling comes first: a tool the parent never granted is
-    // refused before the approval logic — the gate is never bypassed.
-    const { permitted, refused } = partitionByCeiling(pending, ceiling);
-    for (const call of refused) {
+    // The server's tool rules come first: a tool the parent never granted, or
+    // one this run may never call, is refused before the approval logic — the
+    // gate is never bypassed.
+    const { permitted, refused } = partitionByPolicy(pending, {
+      ceiling,
+      forbidden: forbiddenTools,
+    });
+    for (const { call, reason } of refused) {
+      if (reason === "forbidden") {
+        toolLog.push(
+          `→ ${call.name} is not available to this run: refused. Do not retry it; finish the work you were given.`,
+        );
+        await appendRunEvent(runId, "error", {
+          tool: call.name,
+          message: "refused — not available to this run",
+        });
+        continue;
+      }
       toolLog.push(
         `→ ${call.name} is outside this run's delegation ceiling: refused. Do not retry it; work with the tools you were given.`,
       );
@@ -1126,27 +1156,40 @@ async function runTimeZone(runId: string): Promise<string> {
 }
 
 /**
- * The delegation ceiling of a run, restored from its task's brief.
+ * The tool policy of a run: its delegation ceiling and whether it is a child.
  *
- * A delegated child may be resumed long after the delegation (a parked
- * approval, a retry). The brief is the durable record of what the parent
- * granted, so the ceiling comes back from it — never from the model.
+ * The **ceiling** is restored from the run's task brief — the durable record
+ * of what the parent granted. A delegated child may be resumed long after the
+ * delegation (a parked approval, a retry); the ceiling comes back from the
+ * brief, never from the model.
+ *
+ * A **child** (a delegated child or a group member turn) may never start
+ * background work: that would grow a tree outside the bounded delegation.
  */
-async function runCeiling(runId: string): Promise<string[] | null> {
+async function runPolicy(runId: string): Promise<{
+  ceiling: string[] | null;
+  isChild: boolean;
+}> {
   const { data } = await supabaseAdmin()
     .from("agent_runs")
-    .select("work_task_id")
+    .select("parent_run_id, work_task_id")
     .eq("id", runId)
     .maybeSingle();
-  const taskId = (data as { work_task_id?: string | null } | null)?.work_task_id;
-  if (!taskId) return null;
+  const row = data as
+    | { parent_run_id?: string | null; work_task_id?: string | null }
+    | null;
+  const isChild = Boolean(row?.parent_run_id);
+  if (!row?.work_task_id) return { ceiling: null, isChild };
 
   const { data: task } = await supabaseAdmin()
     .from("work_tasks")
     .select("brief")
-    .eq("id", taskId)
+    .eq("id", row.work_task_id)
     .maybeSingle();
-  return ceilingFromBrief((task as { brief?: unknown } | null)?.brief);
+  return {
+    ceiling: ceilingFromBrief((task as { brief?: unknown } | null)?.brief),
+    isChild,
+  };
 }
 
 /**
@@ -1210,6 +1253,13 @@ async function runAgentInternal(
 
   const threadContext = await runThreadContext(runId);
 
+  // The server's tool policy for this run: the delegation ceiling (restored
+  // from the task's brief when the caller did not pass one) and the tools a
+  // child may never call.
+  const policy = await runPolicy(runId);
+  const ceiling = input.ceiling ?? policy.ceiling;
+  const forbiddenTools = policy.isChild ? CHILD_FORBIDDEN_TOOLS : [];
+
   const compiled = buildGraph({
     runId,
     userId,
@@ -1217,7 +1267,8 @@ async function runAgentInternal(
     preferredModel: input.preferredModel,
     mcp,
     approvalMode: input.approvalMode,
-    ceiling: input.ceiling ?? null,
+    ceiling,
+    forbiddenTools,
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: input.tz ?? (await runTimeZone(runId)),
     group: input.group,
@@ -1315,13 +1366,18 @@ async function resumeAgentRunInternal(input: {
     return null;
   });
 
+  // The same policy a fresh run gets: the ceiling comes back from the task's
+  // brief, and a child never gets the background-run tool.
+  const policy = await runPolicy(runId);
+
   const compiled = buildGraph({
     runId,
     userId,
     usage,
     preferredModel,
     mcp,
-    ceiling: await runCeiling(runId),
+    ceiling: policy.ceiling,
+    forbiddenTools: policy.isChild ? CHILD_FORBIDDEN_TOOLS : [],
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: await runTimeZone(runId),
     group: groupContext ?? undefined,

@@ -90,6 +90,57 @@ export function partitionByCeiling<T extends { name: string }>(
 }
 
 /**
+ * The tools a delegated child may never call.
+ *
+ * `start_background_run` starts durable work of its own. A child that may
+ * start background runs would grow a second, untracked tree outside the
+ * delegation the server bounded (depth, children, revisions) — the very
+ * divergence the engine-of-record rule forbids. The rule is the server's:
+ * the model never grants it, and the gate refuses a forced call.
+ */
+export const CHILD_FORBIDDEN_TOOLS: readonly string[] = ["start_background_run"];
+
+/**
+ * Splits the calls of one round into the permitted and the refused ones.
+ *
+ * Two server rules apply, in this order:
+ *
+ * 1. the **delegation ceiling** — a tool the parent never granted is
+ *    refused (never executed, never parked on an approval);
+ * 2. the **forbidden tools** — a tool this run may never call at all
+ *    (a delegated child starting background work).
+ *
+ * The reason travels with the refusal so the gate can log *why* a call was
+ * turned down.
+ */
+export function partitionByPolicy<T extends { name: string }>(
+  calls: readonly T[],
+  policy: {
+    ceiling?: readonly string[] | null;
+    forbidden?: readonly string[];
+  },
+): {
+  permitted: T[];
+  refused: Array<{ call: T; reason: "ceiling" | "forbidden" }>;
+} {
+  const forbidden = new Set(policy.forbidden ?? []);
+  const permitted: T[] = [];
+  const refused: Array<{ call: T; reason: "ceiling" | "forbidden" }> = [];
+  for (const call of calls) {
+    if (forbidden.has(call.name)) {
+      refused.push({ call, reason: "forbidden" });
+      continue;
+    }
+    if (!ceilingAllows(policy.ceiling, call.name)) {
+      refused.push({ call, reason: "ceiling" });
+      continue;
+    }
+    permitted.push(call);
+  }
+  return { permitted, refused };
+}
+
+/**
  * Intersects the three permission sources of a (possibly delegated) run.
  *
  * Never widens: every tool in the result is present in each constrained

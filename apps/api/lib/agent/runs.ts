@@ -192,6 +192,8 @@ export type RunContextRow = {
   thread_id: string | null;
   model: string | null;
   tz: string | null;
+  /** The run this one hangs under (a delegated child or a group member). */
+  parent_run_id: string | null;
 };
 
 /** Reads the context of one run (null when the run does not exist). */
@@ -200,7 +202,9 @@ export async function loadRunContext(
 ): Promise<RunContextRow | null> {
   const { data } = await supabaseAdmin()
     .from("agent_runs")
-    .select("user_id, agent_id, work_task_id, thread_id, model, tz")
+    .select(
+      "user_id, agent_id, work_task_id, thread_id, model, tz, parent_run_id",
+    )
     .eq("id", runId)
     .maybeSingle();
   return (data as RunContextRow | null) ?? null;
