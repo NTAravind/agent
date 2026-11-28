@@ -460,10 +460,15 @@ describe("ordinary-chat MCP approvals", () => {
     );
     assert.ok(approvalPart);
     assert.ok(approvalPart.signature);
+    // Flip a character in the middle of the signature. The *last* base64url
+    // character of a 32-byte HMAC carries 2 padding bits, so changing only it
+    // sometimes decodes to byte-identical bytes (~6% of signatures) and the
+    // tampered signature would still verify.
+    const at = Math.floor(approvalPart.signature.length / 2);
     approvalPart.signature =
-      approvalPart.signature.endsWith("x")
-        ? `${approvalPart.signature.slice(0, -1)}y`
-        : `${approvalPart.signature.slice(0, -1)}x`;
+      approvalPart.signature.slice(0, at) +
+      (approvalPart.signature[at] === "A" ? "B" : "A") +
+      approvalPart.signature.slice(at + 1);
 
     const messages: ModelMessage[] = [
       { role: "user", content: "Search my Gmail inbox" },
