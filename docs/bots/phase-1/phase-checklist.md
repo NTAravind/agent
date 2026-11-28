@@ -38,6 +38,28 @@ Legend: **[B]** blocks later tasks · **[?]** needs an open question answered fi
 
 ## Phase 3 — Orchestration: delegation, aggregation, general chat, background tool
 
+**Status after the Phase 3A build** (the delegation engine + the `work_tasks` wiring; the full report is `docs/bots/phase-3a-report.md`, branch `phase-3a`):
+
+| # | State | Notes |
+|---|---|---|
+| 3.1 | done | `apps/api/lib/policy/tools.ts` — `effectiveTools` (pure intersection) + `briefCeiling`; the property test is green |
+| 3.2 | done | the **supervisor graph is the only delegation engine**: a source-level test fails if the agent graph or the group graph creates a work task; the four links are asserted |
+| 3.3 | done | `apps/api/lib/agent/brief.ts` — the structured brief (golden snapshot): the ceiling, the caps, the stage order, the parent's memory refs only, summaries never a transcript |
+| 3.4 | done | the ceiling is enforced in **two** places: `toolsForStep` (the offered set ⊆ the ceiling) and `tool_gate` (`partitionByPolicy`, before the approval logic); the refusal is a run event |
+| 3.5 | done | `apps/api/lib/policy/caps.ts` — depth 2 · children 25 · parallel 4 · revisions 2 · plan ≤ 64 KiB; a violation is a run event, never a hang |
+| 3.6 | **partly** | the revision is automatic (a new run on the same task, budget 2, the attempts are the task's runs) and the task's runs are listable — there is **no lead API to request a revision or to poll a child from the UI** |
+| 3.7 | done | the `verify` node is the only verification (cross-provider, never a specialist); the merge states the gaps; the root outcome (`completed` / `awaiting_review` / `failed`) is server-owned |
+| 3.8 | **partly** | the supervisor graph is the only delegation engine and a chat turn can start durable delegated work (`start_background_run`); the **automatic router for every unbound turn is Q20** (Phase 6+) |
+| 3.9 | done (delivery) | `apps/api/lib/agent/task-complete.ts` — the part carries the four ids, round-trips and is idempotent (the message id is derived from the run id). The **card is not rendered** by the app — that is 6.5 (Phase 6) |
+| 3.10 | done | `apps/api/lib/agent/background-runs.ts` — declaration → gate → task + run → `agentRunRequested`; the tool-call id is the client request id, so a replay returns the **same** task; 5 live tasks per user; a child may not start background work |
+| 3.11 | **partly** | the ceiling is independent of the approval mode. **Phase 3A keeps every child on `deny`** (D-B — the child's sensitive action becomes a `proposed_action` and the lead raises one batch approval); that path is **Phase 3B**. This differs from ADR §7 ("children of a user-initiated run default to `gate`") — see the report §9 |
+| 3.12 | done (Phase 2) | the approval argument binding + the consume semantics (`0026`) |
+| 3.13 | open (3B) | the batch approval row — Phase 3B |
+| 3.14 | **partly** | `apps/api/lib/policy/sizing.ts` — the math is implemented and unit-tested (N × S → children, waves ≤ 4); the delegate node does **not** derive per-item children from an item list yet (the model proposes the briefs) |
+| 3.15 | open | the MCP late-round policy (Q7) is untouched |
+| 3.16 | done | the full suite is green (524/524); the pause / resume / cancel / idempotency tests are unchanged |
+| 3.17 | done | `0027_agent_roster` (applied to the real project) + the roster-aware pool; an empty roster keeps the legacy open pool (Q19); a delegation to a non-rostered Bot is refused with a run event |
+
 | # | Task | Acceptance criterion | Test |
 |---|---|---|---|
 | 3.1 **[B][ADR §1]** | Central policy layer: `effectiveTools(child, parentCeiling, brief)` pure function | Ceiling = intersection; skills/briefs can only narrow (property: output ⊆ each input) | Unit: table-driven intersection cases; attempt to widen → rejected |

@@ -64,6 +64,8 @@ Fallback is **pre-token only**. After the first content part, a 429/5xx is surfa
 3. Snapshot bounded prior turns into `agent_runs.thread_context`.
 4. `inngest.send(agent/run.requested)`. If send fails, the run is marked `failed` so it cannot sit in `queued` forever.
 
+A run may carry a **work task** (`agent_runs.work_task_id`): the task's status then follows the run's (§7.3). The supervisor creates the root task of its delegation; `start_background_run` creates a task for the background work it starts.
+
 ```88:99:apps/api/app/api/agents/run/route.ts
 async function dispatchRun(input: {
   runId: string;
@@ -87,6 +89,7 @@ async function dispatchRun(input: {
 | Approval decision | `approval/decided` | `resumeAgentRun` + `Command({ resume })` |
 | Pause resume / wake | `run/resumed` | `invoke(null)` from checkpoint |
 | Group parent after child | `resumeGroupParentForChild` | Parent stays parked while the child is on an approval |
+| Model tool call | `start_background_run` → `agent/run.requested` | Creates a `work_tasks` row + a durable run; the tool-call id is the client request id, so a replay returns the **same** task |
 
 ---
 
@@ -289,7 +292,9 @@ Reducers are chosen so retries **append** findings/tool logs and **replace** pen
 
 **`toolsForStep`** — round 0–1: full set; later rounds: `CORE_TOOLS` (`web_search`, `fetch_page`, `search_notes`, `read_note`, `load_skill`) plus **always-on group tools**. Final round: **no tools** (forced prose). Skills can only **narrow**.
 
-**`tool_gate`** — see §7. `interrupt()` parks the run. Resume reads the **DB approval row**, never the interrupt payload.
+The **delegation ceiling** (`ceiling`, Phase 3A) is applied on top: the offered set is always a subset of the tools the parent granted, and the gate refuses a forced call outside it. A delegated run restores its ceiling from its task's brief on resume — never from the model.
+
+**`tool_gate`** — see §7. `interrupt()` parks the run. Resume reads the **DB approval row**, never the interrupt payload. Two server rules run **before** the approval logic: the delegation ceiling and the forbidden tools (`CHILD_FORBIDDEN_TOOLS` — a delegated child never sees `start_background_run`, and a forced call is refused with a run event).
 
 **`tool_exec`** — routes:
 
@@ -364,6 +369,7 @@ Built-in families (all in `declarations`):
 | Skills | `load_skill` | assigned skills only; `tools[]` intersects |
 | Productivity | tasks / events / free slots | deletes always; updates if `created_by = user` |
 | Routines | `create_routine`, `update_routine`, `delete_routine` | delete; create is a **draft** until HTTP activate |
+| Background work | `start_background_run` | no — it creates a task + a durable run; the **identity** comes from the calling run, never from the model |
 | Dashboards | create/update/refresh/remove widgets | remove uses the gate |
 | Group (member turns only) | `handoff_to`, `ask_agent`, `post_to_group` | target membership checked server-side |
 
@@ -445,7 +451,12 @@ Signature proves **what**; the grant proves **where and once**.
 - The actor decides who may act: `service` / `reconciler` observe, `lead` and `child` act on the tasks they own (a child only on its own), `user` may only cancel, `client` may never write (the table grants clients SELECT only).
 - A revision (`failed → running`, `awaiting_review → running`) is budgeted: `revision_count` may not reach `max_revisions_per_task` (default 2).
 
-**Not wired into the graph yet** — Phase 2 only builds the writer and the storage; the supervisor and the run lifecycle use it in Phase 3.
+**Wired into the run lifecycle (Phase 3A)** — the writer is no longer a lonely module:
+
+- `agent_runs.work_task_id` links a run to the task it executes (`createRun` writes it; `GET /api/runs?task_id=` lists a task's runs).
+- Every run status write syncs the task through the writer (`lib/work-tasks/run-sync.ts`): `running → running`, `awaiting_approval`/`paused → awaiting_approval`, `failed → failed`, `succeeded → completed`. A sync failure is a `work_task_sync_failed` run event and never breaks the run.
+- The user's cancellation cancels the task of the run **and of its children**; a resume reconciles the task before the run continues (`reconcileTaskOnResume`).
+- A run without a task is untouched by the sync.
 
 ---
 
@@ -457,10 +468,33 @@ File: `apps/api/lib/agent/supervisor.ts`.
 START → delegate → fan_out → verify → merge → END
 ```
 
-- Supervisor **does not research**. It emits briefs for specialist agents (`normalizeBriefs`: drop unknown/dupes, pad to ≥2, cap 4).
-- `fan_out` creates child `agent_runs` with `parent_run_id` and **invokes `runAgent` inline** (`approvalMode: "deny"`). Idempotent: retries reuse existing children.
-- `verify` prefers a model on a **different provider** than the workers (`pickCrossProviderModel`).
-- `merge` writes the parent result.
+The supervisor is the **only** delegation engine (ADR §1): delegation = creating a child `work_tasks` row + a child run, and it happens only in `delegate` / `fan_out`. The group graph hands off between members; the agent graph never delegates. A unit test reads the sources and fails if a second delegation path appears.
+
+**`delegate`** — one structured call proposes the stages and one brief per child. The server owns everything the model may not decide: the ceiling, the caps, the memory references (only the ones the parent could read) and the step limits. The roster decides the pool (`agent_roster`; an empty roster keeps the legacy open pool). A refusal (a Bot outside the roster, an unknown stage, a duplicate) and a cap violation are **run events**, never a silent drop. The lead's own task is created here and linked to the lead run.
+
+**`fan_out`** — runs the plan **stage by stage**: stage *k+1* starts only when every child of the earlier stages is terminal. Within a stage the children run in **waves of ≤ 4** (`Promise.allSettled`). Each child is:
+
+| Link | Value |
+|---|---|
+| `work_tasks.parent_task_id` | the lead's task |
+| `work_tasks.root_task_id` | the root of the tree |
+| `work_tasks.stage` | the stage index |
+| `agent_runs.work_task_id` | the child's own task |
+| `agent_runs.parent_run_id` | the lead run |
+
+The child index is `stage * B + position` (`B` = the children of that stage), so a retry **reuses** the child that already exists instead of duplicating it. A child runs with `approvalMode: "deny"` (it never parks on a human) and with the **delegation ceiling** of its brief — the gate refuses anything outside it. A revision is a **new run on the same task** (`failed → running` through the writer) until the revision budget (2) is spent; then the child is `failed`. A stage whose prerequisite did not succeed is `skipped`. A paused child pauses the lead at `fan_out` (the node is **not** checkpointed, so the resume picks every child up where it stopped).
+
+**`verify`** — the only verification step (ADR §3), and it is **not** a delegated specialist: it runs after every child is terminal and prefers a model on a **different provider** than the workers (`pickCrossProviderModel`). Its answer is parsed for a `VERDICT: OK | ISSUES` line.
+
+**`merge`** — writes the parent result, states the **gaps** explicitly (which specialist produced nothing, which stage was skipped) and never invents a missing finding. The root outcome is a server-side decision, not the model's:
+
+| Outcome | When |
+|---|---|
+| `completed` | the completion criteria hold **and** the verification was clean |
+| `awaiting_review` | the criteria do not hold (or the task asks for a review) — a human decides |
+| `failed` | there is no answer at all |
+
+The criteria live on the task row (`completion_criteria`), the verdict comes from the verifier's own output, and the outcome is a function of the two (`lib/agent/delegation-outcome.ts`).
 
 Pause on a child pauses the parent at `fan_out` (`assertRunActive` + child pause cascade).
 
@@ -538,6 +572,7 @@ Chat streaming uses the same capability gate but stops fallback after first toke
 flowchart TD
   F[finalizeRun updateRunStrict] --> I[Inngest next steps]
   I --> T[persistRunTranscript]
+  I --> C[postTaskCompleteCard]
   I --> R{routine_id?}
   R -->|yes| O[handleRoutineOutcome]
   R -->|no| N[notifyRunOutcome Expo push]
@@ -548,6 +583,19 @@ flowchart TD
 - Group/child/routine runs often **own their own** transcript path; the ordinary persist step is a no-op for them.
 - Top-level non-routine runs push on success/failure. Nested supervisor/member runs do not.
 - Tokens on a parked run are **additive** across resume (`persistedTokensUsed + usage.total()`), so group budgets cannot under-count.
+
+### 12.1 The `task-complete` card
+
+A finished work task announces itself in its conversation with one message part (`apps/api/lib/agent/task-complete.ts`):
+
+```json
+{ "type": "task-complete", "work_task_id": "…", "run_id": "…",
+  "agent_id": "…", "conversation_id": "…", "status": "completed" }
+```
+
+- Only the **root** task posts a card — a delegated child is internal; the lead's report speaks for it.
+- The message id is derived from the run id, so a retried write updates the same row: the card appears **once**, and it never overwrites the answer (the answer uses the run id as its message id).
+- The app does not render it yet (Phase 6 renders "*<Bot> completed your task*" + **Open chat**); the part round-trips through `GET /api/threads/:id` untouched.
 
 ---
 
@@ -576,8 +624,15 @@ apps/api/lib/agent/
   graph.ts            single-agent StateGraph
   state.ts            AgentState annotations + caps
   supervisor.ts       delegate / fan_out / verify / merge
+  delegation.ts       the pure plan (stages, children, index, refusals)
+  delegation-runtime.ts  stage-by-stage execution (waves, revisions, skips)
+  delegation-outcome.ts  verification verdict → completion criteria → outcome
+  brief.ts            the structured child brief (ceiling, caps, memory refs)
+  roster.ts           the roster-aware specialist pool
   group.ts            route / agent_turn / finalize
   tools.ts            builtin declarations + executeToolCall
+  background-runs.ts  the start_background_run service (task + run + dispatch)
+  task-complete.ts    the task-complete message part
   checkpointer.ts     PostgresSaver singleton
   pause.ts            assertRunActive, beginResume
   runs.ts             agent_runs + run_events
@@ -587,6 +642,11 @@ apps/api/lib/agent/
   sleep.ts            agent sleep/wake
   notifications.ts    Expo push
 
+apps/api/lib/policy/         the central permission policy
+  tools.ts             effectiveTools / briefCeiling / the ceiling + forbidden tools
+  caps.ts              the delegation caps (depth 2, children 25, parallel 4, revisions 2, 64 KiB)
+  sizing.ts            the per-item / batch fan-out math
+
 apps/api/lib/inngest/{client,events,functions}.ts
 apps/api/lib/mcp/{tools-loader,chat-tools}.ts
 apps/api/lib/chat/{stream,approval-grant}.ts
@@ -594,7 +654,7 @@ apps/api/lib/approvals.ts
 apps/api/lib/approval-digest.ts   canonical args digest (durable + chat)
 apps/api/lib/approval-gate.ts     the gate's decision rules (pure)
 apps/api/lib/approval-exec.ts     effect ledger + consume after the effect
-apps/api/lib/work-tasks/          status writer + storage (not wired yet)
+apps/api/lib/work-tasks/          status writer + storage + the run→task sync
 apps/api/lib/models/{fallback,generate,registry,capability}.ts
 apps/api/app/api/agents/run/route.ts
 apps/api/app/api/chat/...
@@ -615,6 +675,10 @@ apps/api/app/api/chat/...
 9. **Tool output is untrusted.** It must not change the allow-list except via the explicit `load_skill` intersection.
 10. **Private context stays on `private_ok` chains.** Group handoff/consult to a non-private target is refused, not sanitized.
 11. **`work_tasks.status` has one writer.** `apps/api/lib/work-tasks/status.ts` — no other module may write the status, the timestamps or the revision counter.
+12. **Only the supervisor graph delegates.** A child task + child run is created in `delegate` / `fan_out` and nowhere else; the group graph and the agent graph never create a work task.
+13. **The child's tools are the parent's tools, minus.** `effectiveTools(child ∩ parent ∩ brief)`; the gate refuses a call outside the ceiling, and a brief may only narrow.
+14. **A delegated child may not start background work.** `start_background_run` is forbidden to every run with a parent (the declaration is filtered out and the gate refuses a forced call).
+15. **The root outcome is server-owned.** `completed` / `awaiting_review` / `failed` come from the task's criteria and the verifier's verdict — never from the model's answer.
 
 ---
 
