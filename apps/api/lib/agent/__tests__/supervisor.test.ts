@@ -1,85 +1,67 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 
-import { normalizeBriefs, pickCrossProviderModel, type Specialist } from "../supervisor";
+import { pickCrossProviderModel, toProposals } from "../supervisor";
 
-const specialists: Specialist[] = [
-  { id: "a", name: "Researcher", role: "facts" },
-  { id: "b", name: "Critic", role: "gaps" },
-  { id: "c", name: "Writer", role: "prose" },
-];
+/**
+ * The supervisor's delegation (Phase 3A).
+ *
+ * The brief normalization moved into the delegation planner
+ * (`lib/agent/delegation.ts` — its own test file); what is left here is the
+ * model's output → the planner's proposals, and the cross-provider verifier.
+ */
 
-describe("supervisor delegation", () => {
-  it("keeps valid distinct briefs in the model's order", () => {
-    const briefs = normalizeBriefs(
-      [
-        { agentId: "b", task: "Find the gaps" },
-        { agentId: "a", task: "Gather the facts" },
-      ],
-      specialists,
-      "goal",
-    );
-    assert.deepEqual(
-      briefs.map((brief) => brief.agentId),
-      ["b", "a"],
-    );
-    assert.equal(briefs[0].task, "Find the gaps");
+describe("the delegate model's proposals", () => {
+  it("keeps the model's briefs and fills the server-owned fields", () => {
+    const proposals = toProposals([
+      {
+        agentId: "agent-a",
+        objective: "Find the competitors",
+        stage: 1,
+        context: ["The user asked for Bangalore competitors."],
+        allowedTools: ["web_search"],
+        completionCriteria: { sources: 3 },
+      },
+    ]);
+
+    assert.equal(proposals.length, 1);
+    assert.equal(proposals[0].agentId, "agent-a");
+    assert.equal(proposals[0].objective, "Find the competitors");
+    assert.equal(proposals[0].stage, 1);
+    assert.deepEqual(proposals[0].context, ["The user asked for Bangalore competitors."]);
+    assert.deepEqual(proposals[0].allowedTools, ["web_search"]);
+    assert.deepEqual(proposals[0].completionCriteria, { sources: 3 });
+    // The server owns these — the model never fills them.
+    assert.deepEqual(proposals[0].memoryRefs, []);
+    assert.deepEqual(proposals[0].skills, []);
+    assert.deepEqual(proposals[0].items, []);
+    assert.equal(proposals[0].expectedOutputSchema, null);
   });
 
-  it("drops unknown ids and duplicate assignments", () => {
-    const briefs = normalizeBriefs(
-      [
-        { agentId: "nope", task: "not a specialist" },
-        { agentId: "a", task: "first" },
-        { agentId: "a", task: "duplicate" },
-      ],
-      specialists,
-      "goal",
-    );
-    // "a" survives once; padding fills the second seat with "b".
-    assert.deepEqual(
-      briefs.map((brief) => brief.agentId),
-      ["a", "b"],
-    );
-    assert.equal(briefs[0].task, "first");
+  it("parses the expected output schema the model proposes", () => {
+    const proposals = toProposals([
+      {
+        agentId: "agent-a",
+        objective: "Find the competitors",
+        expectedOutputSchema: '{"type":"object","properties":{"findings":{}}}',
+      },
+    ]);
+    assert.deepEqual(proposals[0].expectedOutputSchema, {
+      type: "object",
+      properties: { findings: {} },
+    });
   });
 
-  it("always delegates to at least 2 specialists", () => {
-    const briefs = normalizeBriefs([{ agentId: "a", task: "only one" }], specialists, "my goal");
-    assert.equal(briefs.length, 2);
-    assert.notEqual(briefs[0].agentId, briefs[1].agentId);
-    // The padded brief carries the goal so the specialist isn't flying blind.
-    assert.match(briefs[1].task, /my goal/);
+  it("ignores a broken expected output schema", () => {
+    const proposals = toProposals([
+      { agentId: "agent-a", objective: "x", expectedOutputSchema: "not json" },
+    ]);
+    assert.equal(proposals[0].expectedOutputSchema, null);
   });
 
-  it("ignores empty tasks", () => {
-    const briefs = normalizeBriefs(
-      [
-        { agentId: "a", task: "   " },
-        { agentId: "b", task: "real task" },
-      ],
-      specialists,
-      "goal",
-    );
-    assert.deepEqual(
-      briefs.map((brief) => brief.agentId),
-      ["b", "a"],
-    );
-    assert.equal(briefs[0].task, "real task");
-  });
-
-  it("caps the fan-out at 4 briefs", () => {
-    const pool: Specialist[] = Array.from({ length: 6 }, (_, index) => ({
-      id: `s${index}`,
-      name: `Specialist ${index}`,
-      role: null,
-    }));
-    const briefs = normalizeBriefs(
-      pool.map((specialist) => ({ agentId: specialist.id, task: `task ${specialist.id}` })),
-      pool,
-      "goal",
-    );
-    assert.equal(briefs.length, 4);
+  it("defaults the stage to the first one", () => {
+    const proposals = toProposals([{ agentId: "agent-a", objective: "x" }]);
+    assert.equal(proposals[0].stage, 0);
   });
 });
 
@@ -125,6 +107,6 @@ describe("cross-provider verifier", () => {
   it("stays within the remaining keyed providers", () => {
     const model = pickCrossProviderModel(new Set(["google", "groq"]));
     assert.ok(model, "openrouter key is available");
-    assert.ok(model?.startsWith("openrouter:"), model);
+    assert.ok(model?.startsWith("openrouter:"), model ?? "no model");
   });
 });

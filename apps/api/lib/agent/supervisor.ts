@@ -12,6 +12,26 @@ import {
   type RunAgentInput,
   type UsageSink,
 } from "@/lib/agent/graph";
+import { ProposedBriefSchema, type ProposedBrief } from "@/lib/agent/brief";
+import { buildDelegationPlan, type DelegationPlan } from "@/lib/agent/delegation";
+import {
+  renderBriefPrompt,
+  runDelegation,
+  type ChildOutcome,
+  type DelegationRuntimeDeps,
+  type RuntimeChild,
+} from "@/lib/agent/delegation-runtime";
+import {
+  DEFAULT_ROOT_CRITERIA,
+  decideRootOutcome,
+  evaluateCriteria,
+  parseVerification,
+  type RootOutcome,
+} from "@/lib/agent/delegation-outcome";
+import { loadSpecialistPool, type SpecialistPool } from "@/lib/agent/roster";
+import { declarations } from "@/lib/agent/tools";
+import { briefCeiling } from "@/lib/policy/tools";
+import { DELEGATION_CAPS } from "@/lib/policy/caps";
 import {
   RunCancelledError,
   RunPausedError,
@@ -20,66 +40,84 @@ import {
 } from "@/lib/agent/pause";
 import { getCheckpointer } from "@/lib/agent/checkpointer";
 import {
+  RunCreationError,
   appendPerfRunEvent,
   appendRunEvent,
   createRun,
   failRun,
-  listChildRuns,
+  linkRunToTask,
+  loadRunContext,
   updateRun,
   updateRunStrict,
 } from "@/lib/agent/runs";
 import { generateTextWithFallback } from "@/lib/models/generate";
-import { primeMobileModel } from "@/lib/models/catalog";
 import { findRegistryEntry, listRegistry } from "@/lib/models/registry";
 import { providersWithKeys } from "@/lib/models";
 import { measurePerf, withPerfScope } from "@/lib/perf";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { listMemories } from "@/lib/knowledge/search";
+import { createWorkTask, getWorkTask } from "@/lib/work-tasks/store";
+import {
+  reconcileWorkTask,
+  transitionWorkTask,
+} from "@/lib/work-tasks/status";
+import {
+  IllegalTransitionError,
+  RevisionLimitError,
+} from "@/lib/work-tasks/types";
+import { LIVE_WORK_TASK_STATUSES } from "@agent/shared";
 
 /**
- * Supervisor graph (Phase 7 slice C): delegate → fan_out → verify → merge.
+ * Supervisor graph (Phase 3A): delegate → fan_out → verify → merge.
+ * The supervisor never researches itself. It splits the goal into a **plan**
+ * of ordered stages, delegates each stage to the user's specialist agents as
+ * their own child work task + child run, cross-checks the results with a
+ * verifier model on a *different provider* than the workers, and merges
+ * everything into one report.
  *
- * The supervisor never researches itself. It splits the goal into briefs for
- * the user's specialist agents, runs each specialist as its own child run
- * (parallel, nested under this run via parent_run_id), cross-checks the
- * results with a verifier model on a *different provider* than the workers,
- * and merges everything into one report.
+ * Phase 3A changed three things:
+ *
+ * 1. **The delegation is a task tree.** Every delegated child gets a
+ *    `work_tasks` row (parent, root, stage, dependencies, brief) and a child
+ *    run linked to it. The root task follows the lead run.
+ * 2. **The stages run one after another** (ADR §2): stage k+1 starts only
+ *    when every child of the earlier stages is terminal; within a stage the
+ *    children run in waves of at most four.
+ * 3. **The child is bounded.** The brief carries the delegation ceiling (the
+ *    tools the parent granted), the caps and the completion criteria — the
+ *    model may only narrow them. The gate enforces the ceiling.
  *
  * Children run with approvalMode "deny": a supervisor child must never park
  * on a human approval — sensitive calls are auto-denied and the specialist
  * works around them (direct runs keep the full approval gate).
  *
  * Durability: nodes checkpoint to Postgres like the single-agent graph. The
- * fan_out node is idempotent — an Inngest retry reuses children that already
- * exist for this parent instead of duplicating them.
+ * fan_out node is idempotent — an Inngest retry reuses the children that
+ * already exist for this parent instead of duplicating them (the child index
+ * is `stage * B + position`).
  */
 
-export type Specialist = {
-  id: string;
-  name: string;
-  role: string | null;
-  /** Validated preferred model for this specialist's child runs. */
-  model?: string;
-};
+export type { Specialist } from "@/lib/agent/roster";
 
-export type Brief = { agentId: string; task: string };
-
-type ChildOutcome = {
-  runId: string;
-  agentId: string;
-  name: string;
-  status: string;
-  answer: string;
-};
-
-const SupervisorState = Annotation.Root({
+const SupervisorGraphState = Annotation.Root({
   userId: Annotation<string>,
   runId: Annotation<string>,
   goal: Annotation<string>,
 
-  /** The delegation plan (one brief per specialist). */
-  briefs: Annotation<Brief[]>({
+  /** The delegation plan (one brief per child, stage by stage). */
+  plan: Annotation<DelegationPlan | null>({
     reducer: (_prev, next) => next ?? _prev,
-    default: () => [],
+    default: () => null,
+  }),
+  /** The root task of the delegation. */
+  rootTaskId: Annotation<string | null>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => null,
+  }),
+  /** The completion criteria of the root task. */
+  criteria: Annotation<Record<string, unknown>>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => ({}),
   }),
   /** Child run outcomes, in delegation order. */
   children: Annotation<ChildOutcome[]>({
@@ -91,6 +129,21 @@ const SupervisorState = Annotation.Root({
     reducer: (_prev, next) => next ?? _prev,
     default: () => "",
   }),
+  /** True when the verification found a material issue. */
+  verificationIssues: Annotation<boolean>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => false,
+  }),
+  /** True when the verify node ran. */
+  verificationRan: Annotation<boolean>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => false,
+  }),
+  /** The outcome of the root task. */
+  outcome: Annotation<RootOutcome | null>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => null,
+  }),
   result: Annotation<string>({
     reducer: (_prev, next) => next ?? _prev,
     default: () => "",
@@ -101,47 +154,9 @@ const SupervisorState = Annotation.Root({
   }),
 });
 
-type SupervisorStateType = typeof SupervisorState.State;
+type SupervisorStateType = typeof SupervisorGraphState.State;
 
 // --- Pure helpers (unit-tested) ---------------------------------------------
-
-/**
- * Turns the delegate LLM's output into the run's briefs: drops unknown or
- * duplicate specialist ids, and pads with unused specialists so a supervisor
- * run always delegates to ≥2 agents (the cross-check needs two perspectives).
- * Capped at 4 briefs so one run can't fan out unbounded.
- */
-export function normalizeBriefs(
-  delegations: Array<{ agentId: string; task: string }>,
-  specialists: Specialist[],
-  goal: string,
-): Brief[] {
-  const byId = new Map(specialists.map((specialist) => [specialist.id, specialist]));
-  const seen = new Set<string>();
-  const briefs: Brief[] = [];
-
-  for (const delegation of delegations) {
-    const specialist = byId.get(delegation.agentId);
-    const task = delegation.task.trim();
-    if (!specialist || seen.has(specialist.id) || !task) continue;
-    seen.add(specialist.id);
-    briefs.push({ agentId: specialist.id, task: task.slice(0, 600) });
-  }
-
-  for (const specialist of specialists) {
-    if (briefs.length >= 2) break;
-    if (seen.has(specialist.id)) continue;
-    seen.add(specialist.id);
-    briefs.push({
-      agentId: specialist.id,
-      task: `Research "${goal}" from your own angle as ${specialist.name}${
-        specialist.role ? ` (${specialist.role})` : ""
-      }. Report the key findings with sources.`,
-    });
-  }
-
-  return briefs.slice(0, 4);
-}
 
 /**
  * Picks a verifier model on a different provider than the workers, among
@@ -150,7 +165,7 @@ export function normalizeBriefs(
  * verify node then falls back to the default chain and says so in its event).
  */
 export function pickCrossProviderModel(workerProviders: Set<string>): string | null {
-  const keyed = new Set<string>(providersWithKeys());
+  const keyed = new Set(providersWithKeys());
   const candidates = listRegistry().filter(
     (entry) => !workerProviders.has(entry.provider) && keyed.has(entry.provider),
   );
@@ -159,13 +174,61 @@ export function pickCrossProviderModel(workerProviders: Set<string>): string | n
   return (preferred ?? candidates[0]).id;
 }
 
+/** The JSON the model proposes for a child's output shape. */
+function parseExpectedOutputSchema(raw: string | null | undefined): unknown {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The proposals of the delegate model, as the planner's input.
+ *
+ * The model's schema is deliberately plain (strings, numbers, booleans) so
+ * every provider can serve it; the richer brief fields are filled by the
+ * server, never by the model.
+ */
+export function toProposals(
+  raw: Array<{
+    agentId: string;
+    objective: string;
+    stage?: number;
+    context?: string[];
+    allowedTools?: string[];
+    completionCriteria?: Record<string, string | number | boolean>;
+    expectedOutputSchema?: string | null;
+  }>,
+): ProposedBrief[] {
+  return raw.map((entry) =>
+    ProposedBriefSchema.parse({
+      agentId: entry.agentId,
+      objective: entry.objective,
+      stage: entry.stage ?? 0,
+      context: entry.context ?? [],
+      allowedTools: entry.allowedTools ?? [],
+      completionCriteria: entry.completionCriteria ?? {},
+      expectedOutputSchema: parseExpectedOutputSchema(entry.expectedOutputSchema),
+    }),
+  );
+}
+
 // --- Graph ------------------------------------------------------------------
 
 type SupervisorDeps = {
   runId: string;
   userId: string;
   goal: string;
-  specialists: Specialist[];
+  pool: SpecialistPool;
+  /** The lead's own agent (the roster owner). */
+  ownerAgentId: string | null;
+  /** The conversation the run belongs to. */
+  threadId: string | null;
   preferredModel?: string;
   usage: UsageSink;
 };
@@ -175,8 +238,20 @@ function answerOf(result: unknown): string {
   return typeof answer === "string" ? answer : "";
 }
 
+/** The runs of a child task, oldest first (the attempt order). */
+async function childRuns(
+  taskId: string,
+): Promise<Array<{ id: string; status: string; result: unknown }>> {
+  const { data } = await supabaseAdmin()
+    .from("agent_runs")
+    .select("id, status, result, created_at")
+    .eq("work_task_id", taskId)
+    .order("created_at", { ascending: true });
+  return (data ?? []) as Array<{ id: string; status: string; result: unknown }>;
+}
+
 function buildSupervisorGraph(deps: SupervisorDeps) {
-  const { runId, userId, goal, specialists, preferredModel, usage } = deps;
+  const { runId, userId, goal, pool, preferredModel, usage } = deps;
 
   const nodeEvent = (
     node: string,
@@ -203,24 +278,98 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         },
       );
 
-  const specialistById = (agentId: string) => specialists.find((s) => s.id === agentId);
+  const specialistById = (agentId: string) =>
+    pool.specialists.find((specialist) => specialist.id === agentId);
   const modelFor = (agentId: string) => specialistById(agentId)?.model ?? preferredModel;
 
-  /** Splits the goal into one self-contained brief per specialist. */
+  /**
+   * The root task of the delegation.
+   *
+   * A run that already has a task uses it; otherwise the delegation creates
+   * one (idempotent per run) and links it to the run — the task's status then
+   * follows the lead run.
+   */
+  const ensureRootTask = async (stages: DelegationPlan["stages"]): Promise<{
+    taskId: string;
+    criteria: Record<string, unknown>;
+  }> => {
+    const context = await loadRunContext(runId);
+    if (context?.work_task_id) {
+      const existing = await getWorkTask(context.work_task_id, userId);
+      return {
+        taskId: context.work_task_id,
+        criteria: existing?.completion_criteria ?? DEFAULT_ROOT_CRITERIA,
+      };
+    }
+
+    const { task } = await createWorkTask({
+      userId,
+      objective: goal,
+      agentId: deps.ownerAgentId,
+      threadId: deps.threadId,
+      clientRequestId: `root:${runId}`,
+      brief: {
+        objective: goal,
+        stages,
+        completion_criteria: DEFAULT_ROOT_CRITERIA,
+      },
+      completionCriteria: DEFAULT_ROOT_CRITERIA,
+    });
+
+    await linkRunToTask(runId, task.id, userId);
+    // The task starts with its run.
+    await reconcileWorkTask(task.id).catch((error: unknown) => {
+      console.warn("[supervisor] could not start the root task:", error);
+    });
+    return { taskId: task.id, criteria: DEFAULT_ROOT_CRITERIA };
+  };
+
+  /** Splits the goal into stages and one brief per child. */
   const delegateNode = async (): Promise<Partial<SupervisorStateType>> => {
     await nodeEvent("delegate", "node_start");
     await updateRun(runId, { status: "running" });
 
+    // A plain schema: every provider can serve it, and the server owns
+    // everything the model is not allowed to decide.
     const schema = z.object({
+      stages: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(120).describe("What this stage produces."),
+            dependsOnStages: z
+              .array(z.number().int().min(0).max(7))
+              .max(8)
+              .default([])
+              .describe("The stages this one waits for (their indexes)."),
+          }),
+        )
+        .max(8)
+        .default([]),
       delegations: z
         .array(
           z.object({
             agentId: z.string().describe("Exact id of the specialist to delegate to"),
-            task: z.string().min(1).max(600).describe("Self-contained sub-task"),
+            objective: z.string().min(1).max(2000).describe("Self-contained sub-task"),
+            stage: z.number().int().min(0).max(7).default(0),
+            context: z.array(z.string().max(1000)).max(10).default([]),
+            allowedTools: z
+              .array(z.string().min(1).max(80))
+              .max(30)
+              .default([])
+              .describe("The tools this child needs — it can only narrow them."),
+            completionCriteria: z
+              .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+              .default({}),
+            expectedOutputSchema: z
+              .string()
+              .max(2000)
+              .nullable()
+              .default(null)
+              .describe("A JSON schema as text, or null."),
           }),
         )
         .min(1)
-        .max(4),
+        .max(DELEGATION_CAPS.maxChildrenPerTask),
     });
 
     const { output } = await generateObjectWithFallback({
@@ -235,152 +384,226 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         `Goal: ${goal}`,
         ``,
         `Specialists:`,
-        ...specialists.map((s) => `- ${s.id} — ${s.name}${s.role ? `: ${s.role}` : ""}`),
+        ...pool.specialists.map(
+          (specialist) =>
+            `- ${specialist.id} — ${specialist.name}${specialist.role ? `: ${specialist.role}` : ""}`,
+        ),
         ``,
-        `Split the goal into sub-tasks: one per specialist you need, at least 2, at most ${Math.min(4, specialists.length)}. Each task must be self-contained — the specialist sees only the task text and its own role. Give distinct angles so the results can be cross-checked.`,
+        `Split the goal into ordered stages and delegate one brief per specialist per stage.`,
+        `- At most ${DELEGATION_CAPS.maxChildrenPerTask} children in total; at most ${DELEGATION_CAPS.maxParallelChildren} of them run at the same time.`,
+        `- A later stage waits for the earlier ones: say so with dependsOnStages.`,
+        `- Each brief must be self-contained — the specialist sees only its brief and its own role.`,
+        `- Give distinct angles so the results can be cross-checked.`,
+        `- Name only the tools a specialist really needs. A brief can only narrow the tools it may use.`,
       ].join("\n"),
     });
 
-    const briefs = normalizeBriefs(output.delegations, specialists, goal);
-    await nodeEvent("delegate", "node_end", {
-      delegations: briefs.map((brief) => ({
-        agentId: brief.agentId,
-        task: brief.task.slice(0, 160),
-      })),
+    // The parent's own memory references — a child never gets memory the
+    // parent could not read.
+    const memories = await listMemories(userId, 50, { scope: "user" }).catch(() => []);
+    const availableMemoryRefs = memories.map((memory) => memory.id);
+
+    const { plan, refusals, violations } = buildDelegationPlan({
+      proposals: toProposals(output.delegations),
+      stages: output.stages,
+      pool,
+      goal,
+      parentTaskId: null,
+      rootTaskId: null,
+      // The lead may use every declared tool — that is the ceiling the
+      // children are cut from.
+      parentCeiling: Object.keys(declarations),
+      availableMemoryRefs,
     });
-    return { briefs };
+
+    // A refused delegation and an exceeded cap are run events, never a
+    // silent drop.
+    for (const refusal of refusals) {
+      await appendRunEvent(runId, "error", {
+        node: "delegate",
+        refusal: refusal.reason,
+        agentId: refusal.agentId,
+        message: refusal.message,
+      });
+    }
+    for (const violation of violations) {
+      await appendRunEvent(runId, "error", {
+        node: "delegate",
+        cap: violation.cap,
+        limit: violation.limit,
+        actual: violation.actual,
+        message: violation.message,
+      });
+    }
+
+    // A plan that does not fit the size cap is refused outright.
+    const tooLarge = violations.find((violation) => violation.cap === "max_plan_bytes");
+    if (tooLarge) {
+      throw new Error(`The delegation plan was refused: ${tooLarge.message}`);
+    }
+
+    const { taskId: rootTaskId, criteria } = await ensureRootTask(plan.stages);
+
+    await nodeEvent("delegate", "node_end", {
+      stages: plan.stages.map((stage) => stage.name),
+      children: plan.children.length,
+      refusals: refusals.length,
+      violations: violations.length,
+    });
+    return { plan, rootTaskId, criteria };
   };
 
   /**
-   * Runs every brief as its own child run, in parallel. Children are created
-   * sequentially (so creation order matches delegation order) and re-used on
-   * retry; only unfinished children are executed.
+   * Runs the plan: stage by stage, waves of at most four, every child as its
+   * own work task + run.
    */
   const fanOutNode = async (
     state: SupervisorStateType,
   ): Promise<Partial<SupervisorStateType>> => {
-    await nodeEvent("fan_out", "node_start", { count: state.briefs.length });
+    const plan = state.plan;
+    await nodeEvent("fan_out", "node_start", { count: plan?.children.length ?? 0 });
 
-    const existing = (await listChildRuns(runId, userId)) as Array<{
-      id: string;
-      status: string;
-      agent_id: string | null;
-      result: unknown;
-    }>;
-    const byPriorIndex = new Map(existing.map((row, index) => [index, row]));
-
-    const children: Array<{
-      runId: string;
-      agentId: string;
-      name: string;
-      task: string;
-      alreadyDone: boolean;
-      priorStatus: string;
-      priorAnswer: string;
-    }> = [];
-
-    for (const [index, brief] of state.briefs.entries()) {
-      const specialist = specialistById(brief.agentId);
-      const prior = byPriorIndex.get(index);
-      const matches = prior && prior.agent_id === brief.agentId;
-      if (matches && prior) {
-        children.push({
-          runId: prior.id,
-          agentId: brief.agentId,
-          name: specialist?.name ?? "Specialist",
-          task: brief.task,
-          alreadyDone: ["succeeded", "failed", "cancelled"].includes(prior.status),
-          priorStatus: prior.status,
-          priorAnswer: answerOf(prior.result),
-        });
-      } else {
-        const created = await createRun({
-          userId,
-          goal: brief.task,
-          agentId: brief.agentId,
-          parentRunId: runId,
-          model: specialist?.model ?? preferredModel ?? null,
-        });
-        children.push({
-          runId: created.id,
-          agentId: brief.agentId,
-          name: specialist?.name ?? "Specialist",
-          task: brief.task,
-          alreadyDone: false,
-          priorStatus: "",
-          priorAnswer: "",
-        });
-      }
+    if (!plan || plan.children.length === 0) {
+      await nodeEvent("fan_out", "node_end", { skipped: "no children to run" });
+      return { children: [] };
     }
 
-    // Parallel fan-out: every specialist researches at the same time.
-    const settled = await Promise.allSettled(
-      children.map(async (child) => {
-        if (child.alreadyDone) {
-          return { status: child.priorStatus, result: child.priorAnswer };
-        }
-        if (child.priorStatus === "paused") {
-          // Paused by a sleep/row-pill while this fan_out was parked — continue
-          // the child from its own checkpoint instead of restarting it.
-          return await runAgent({
-            runId: child.runId,
-            userId,
-            goal: child.task,
-            preferredModel: modelFor(child.agentId),
-            approvalMode: "deny",
-            resume: true,
-          });
-        }
-        return await runAgent({
-          runId: child.runId,
+    const rootTaskId = state.rootTaskId ?? "";
+    const threadId = deps.threadId;
+
+    const runtimeDeps: DelegationRuntimeDeps = {
+      // The lead is depth 0; its children are depth 1 (the cap is 2).
+      depth: 0,
+      parentTaskId: rootTaskId,
+      rootTaskId,
+      ensureChildTask: async (
+        child: RuntimeChild,
+        context: { dependsOn: string[] },
+      ) => {
+        const { task, created } = await createWorkTask({
           userId,
-          goal: child.task,
+          objective: child.brief.objective,
+          agentId: child.agentId,
+          parentTaskId: rootTaskId,
+          rootTaskId,
+          stage: child.stage,
+          dependsOn: context.dependsOn,
+          brief: child.brief as unknown as Record<string, unknown>,
+          plan: {
+            index: child.index,
+            stage: child.stage,
+            position: child.position,
+            agentId: child.agentId,
+          },
+          completionCriteria: child.brief.completion_criteria,
+          threadId,
+          clientRequestId: `child:${rootTaskId}:${child.index}`,
+        });
+        return { taskId: task.id, created };
+      },
+      ensureChildRun: async ({ child, taskId, attempt }) => {
+        const existing = (await childRuns(taskId))[attempt];
+        if (existing) {
+          return {
+            runId: existing.id,
+            created: false,
+            status: existing.status,
+            answer: answerOf(existing.result),
+          };
+        }
+        try {
+          const created = await createRun({
+            userId,
+            goal: renderBriefPrompt(child.brief),
+            agentId: child.agentId,
+            parentRunId: runId,
+            threadId,
+            model: modelFor(child.agentId),
+            workTaskId: taskId,
+            idempotencyKey: `child:${taskId}:${attempt}`,
+          });
+          return {
+            runId: created.id,
+            created: true,
+            status: created.status,
+            answer: "",
+          };
+        } catch (error) {
+          // A concurrent attempt won the race — reuse its run.
+          if (error instanceof RunCreationError && error.code === "23505") {
+            const winner = (await childRuns(taskId))[attempt];
+            if (winner) {
+              return {
+                runId: winner.id,
+                created: false,
+                status: winner.status,
+                answer: answerOf(winner.result),
+              };
+            }
+          }
+          throw error;
+        }
+      },
+      runChild: async ({ child, runId: childRunId, resume }) => {
+        const outcome = await runAgent({
+          runId: childRunId,
+          userId,
+          goal: renderBriefPrompt(child.brief),
           preferredModel: modelFor(child.agentId),
           approvalMode: "deny",
+          // The ceiling the parent granted — enforced by the child's gate.
+          ceiling: briefCeiling(child.brief.allowed_tools),
+          resume,
         });
-      }),
-    );
+        return { status: outcome.status, result: outcome.result ?? "" };
+      },
+      moveTask: async ({ taskId, to, expectedFrom }) => {
+        try {
+          const result = await transitionWorkTask({
+            taskId,
+            to,
+            expectedFrom,
+            actor: "lead",
+            runId,
+          });
+          return { applied: result.applied, limited: false };
+        } catch (error) {
+          if (error instanceof RevisionLimitError) {
+            return { applied: false, limited: true };
+          }
+          console.warn("[supervisor] could not move the child task:", error);
+          return { applied: false, limited: false };
+        }
+      },
+      event: async (payload) => {
+        await appendRunEvent(runId, "message", { node: "fan_out", ...payload });
+      },
+    };
 
-    const outcomes: ChildOutcome[] = children.map((child, index) => {
-      const outcome = settled[index];
-      if (!outcome) {
-        return { runId: child.runId, agentId: child.agentId, name: child.name, status: "failed", answer: "" };
-      }
-      if (outcome.status === "fulfilled") {
-        return {
-          runId: child.runId,
-          agentId: child.agentId,
-          name: child.name,
-          status: outcome.value.status,
-          answer: outcome.value.result ?? "",
-        };
-      }
-      // The child's own run row and events carry the error detail; the
-      // parent timeline only needs to know it didn't produce a result.
-      return {
-        runId: child.runId,
-        agentId: child.agentId,
-        name: child.name,
-        status: "failed",
-        answer: "",
-      };
-    });
+    const result = await runDelegation(plan, runtimeDeps);
 
-    const anyPaused = outcomes.some((child) => child.status === "paused");
     await nodeEvent("fan_out", "node_end", {
-      children: outcomes.map((child) => ({
+      children: result.children.map((child) => ({
         runId: child.runId,
+        taskId: child.taskId,
         agentId: child.agentId,
         name: child.name,
         status: child.status,
+        revisions: child.revisions,
       })),
-      ...(anyPaused ? { paused: true } : {}),
+      succeeded: result.succeeded,
+      failed: result.failed,
+      skipped: result.skipped,
+      ...(result.skippedStages.length > 0
+        ? { skippedStages: result.skippedStages }
+        : {}),
     });
+
     // A paused child means this run was paused too (explicitly, or via the
     // child's agent sleeping). Do NOT checkpoint fan_out — the resume re-runs
     // it and picks each child up where it stopped.
-    if (anyPaused) throw new RunPausedError();
-    return { children: outcomes };
+    if (result.paused) throw new RunPausedError();
+    return { children: result.children };
   };
 
   /**
@@ -392,10 +615,12 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
   ): Promise<Partial<SupervisorStateType>> => {
     await nodeEvent("verify", "node_start");
 
-    const succeeded = state.children.filter((child) => child.status === "succeeded" && child.answer);
+    const succeeded = state.children.filter(
+      (child) => child.status === "succeeded" && child.answer,
+    );
     if (succeeded.length === 0) {
       await nodeEvent("verify", "node_end", { skipped: "no specialist results to check" });
-      return { verification: "" };
+      return { verification: "", verificationIssues: false, verificationRan: false };
     }
 
     const workerProviders = new Set<string>(
@@ -415,6 +640,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         ...succeeded.map((child) => `### ${child.name}\n${child.answer.slice(0, 3000)}`),
         ``,
         `Cross-check these results against each other: contradictions, unsupported claims, missing or weak sources. Output a bullet list of corrections the final report must apply, or write "No material issues."`,
+        `End with a line "VERDICT: OK" when there is nothing material to correct, or "VERDICT: ISSUES" when there is.`,
       ].join("\n"),
       system:
         "You are an independent verifier. You did not do this research — check it critically and never invent corrections.",
@@ -424,13 +650,19 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     });
     usage.add(result.usage?.inputTokens, result.usage?.outputTokens);
 
+    const verdict = parseVerification(text);
     await nodeEvent("verify", "node_end", {
       model: modelId,
       crossProvider: Boolean(verifierModel),
       workerProviders: [...workerProviders],
+      materialIssues: verdict.materialIssues,
       notes: truncate(text, 300),
     });
-    return { verification: text };
+    return {
+      verification: verdict.notes,
+      verificationIssues: verdict.materialIssues,
+      verificationRan: true,
+    };
   };
 
   /** Merges the specialist results, applying the cross-check corrections. */
@@ -439,11 +671,15 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
   ): Promise<Partial<SupervisorStateType>> => {
     await nodeEvent("merge", "node_start");
 
-    const succeeded = state.children.filter((child) => child.status === "succeeded" && child.answer);
-    const failed = state.children.filter((child) => !(child.status === "succeeded" && child.answer));
+    const succeeded = state.children.filter(
+      (child) => child.status === "succeeded" && child.answer,
+    );
+    const failed = state.children.filter((child) => child.status === "failed");
+    const skipped = state.children.filter((child) => child.status === "skipped");
     if (succeeded.length === 0) {
       await nodeEvent("merge", "node_end", { failed: true });
-      return { result: "" };
+      await writeRootOutcome(runId, state.rootTaskId, "failed");
+      return { result: "", outcome: "failed" };
     }
 
     const lines = [
@@ -458,12 +694,21 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         `Specialists without a result: ${failed.map((child) => child.name).join(", ")}. Do not invent their findings.`,
       );
     }
+    if (skipped.length > 0) {
+      lines.push(
+        ``,
+        `Specialists that were skipped (a prerequisite stage did not succeed): ${skipped.map((child) => child.name).join(", ")}. Do not invent their findings.`,
+      );
+    }
     if (state.verification) {
       lines.push(``, `Independent cross-check notes (apply these corrections):`, state.verification);
     }
     lines.push(
       ``,
       `Write the final answer to the goal. Structure: short answer first, then key details, then sources. Cite sources as [title](url). Apply the cross-check corrections where they are supported.`,
+      failed.length > 0 || skipped.length > 0
+        ? `State the gaps explicitly: say which parts of the goal are not covered and why.`
+        : `Do not claim anything the specialists did not report.`,
     );
 
     const { text, modelId, result } = await generateTextWithFallback({
@@ -476,11 +721,31 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     });
     usage.add(result.usage?.inputTokens, result.usage?.outputTokens);
 
-    await nodeEvent("merge", "node_end", { model: modelId });
-    return { result: text, finalModel: modelId };
+    // The criteria are the task's own — the model never decides them.
+    const criteria = evaluateCriteria(state.criteria, {
+      succeeded: succeeded.length,
+      failed: failed.length,
+      skipped: skipped.length,
+      total: state.children.length,
+      verificationRan: state.verificationRan,
+      verificationClean: !state.verificationIssues,
+    });
+    const outcome = decideRootOutcome({
+      hasResult: text.trim().length > 0,
+      criteriaMet: criteria.met,
+      reviewRequired: state.criteria.review_required === true,
+    });
+
+    await nodeEvent("merge", "node_end", {
+      model: modelId,
+      outcome,
+      ...(criteria.reasons.length > 0 ? { unmet: criteria.reasons } : {}),
+    });
+    await writeRootOutcome(runId, state.rootTaskId, outcome);
+    return { result: text, finalModel: modelId, outcome };
   };
 
-  return new StateGraph(SupervisorState)
+  return new StateGraph(SupervisorGraphState)
     .addNode("delegate", withPause("delegate", delegateNode))
     .addNode("fan_out", withPause("fan_out", fanOutNode))
     .addNode("verify", withPause("verify", verifyNode))
@@ -492,34 +757,51 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     .addEdge("merge", END);
 }
 
-// --- Execution --------------------------------------------------------------
-
-/** The user's specialist pool: non-supervisor agents, oldest first. */
-async function loadSpecialists(userId: string): Promise<Specialist[]> {
-  const { data } = await supabaseAdmin()
-    .from("agents")
-    .select("id, name, role, model")
-    .eq("user_id", userId)
-    .eq("is_supervisor", false)
-    .order("created_at", { ascending: true })
-    .limit(6);
-
-  const specialists: Specialist[] = [];
-  for (const row of (data ?? []) as Array<{
-    id: string;
-    name: string;
-    role: string | null;
-    model: string | null;
-  }>) {
-    // A model disabled in the dashboard falls back to the graph's own chains.
-    const model = row.model && (await primeMobileModel(row.model)) ? row.model : undefined;
-    specialists.push({ id: row.id, name: row.name, role: row.role, ...(model ? { model } : {}) });
+/**
+ * Writes the root task's final status — always through the Phase 2 writer.
+ *
+ * The lead decides: `completed` when the criteria and the verification hold,
+ * `awaiting_review` when a human has to look, `failed` when there is no
+ * answer at all.
+ */
+async function writeRootOutcome(
+  runId: string,
+  rootTaskId: string | null,
+  outcome: RootOutcome,
+): Promise<void> {
+  if (!rootTaskId) return;
+  const to = outcome === "completed" ? "completed" : outcome === "awaiting_review" ? "awaiting_review" : "failed";
+  try {
+    await transitionWorkTask({
+      taskId: rootTaskId,
+      to,
+      expectedFrom: [...LIVE_WORK_TASK_STATUSES],
+      actor: "lead",
+      runId,
+    });
+  } catch (error) {
+    if (error instanceof IllegalTransitionError) {
+      // The task never started (it is still pending) — start it and retry.
+      await reconcileWorkTask(rootTaskId).catch(() => {});
+      await transitionWorkTask({
+        taskId: rootTaskId,
+        to,
+        expectedFrom: [...LIVE_WORK_TASK_STATUSES],
+        actor: "lead",
+        runId,
+      }).catch((retryError: unknown) => {
+        console.warn("[supervisor] could not write the root outcome:", retryError);
+      });
+      return;
+    }
+    console.warn("[supervisor] could not write the root outcome:", error);
   }
-  return specialists;
 }
 
+// --- Execution --------------------------------------------------------------
+
 /**
- * Executes a supervisor run: delegate → parallel specialist children →
+ * Executes a supervisor run: delegate → staged specialist children →
  * cross-provider verify → merge. Falls back to the single-agent graph when
  * the user has fewer than 2 specialists (nothing to cross-check yet).
  */
@@ -554,8 +836,14 @@ async function runSupervisorInternal(
     return { status: "failed" };
   }
 
-  const specialists = await loadSpecialists(userId);
-  if (specialists.length < 2) {
+  const context = await loadRunContext(runId);
+  const ownerAgentId = context?.agent_id ?? null;
+  const threadId = context?.thread_id ?? null;
+
+  // The pool is the roster (ADR §5); an empty roster keeps the legacy open
+  // pool (Q19).
+  const pool = await loadSpecialistPool(userId, ownerAgentId);
+  if (pool.specialists.length < 2) {
     await appendRunEvent(runId, "message", {
       node: "supervisor",
       message: "Supervisor needs at least 2 specialist agents — running as a single agent.",
@@ -572,7 +860,9 @@ async function runSupervisorInternal(
     runId,
     userId,
     goal,
-    specialists,
+    pool,
+    ownerAgentId,
+    threadId,
     preferredModel: input.preferredModel,
     usage,
   }).compile({ checkpointer });
@@ -600,7 +890,9 @@ async function runSupervisorInternal(
       return { status: "succeeded", result: finalState.result };
     }
 
-    const failedChildren = finalState.children.filter((child) => child.status !== "succeeded").length;
+    const failedChildren = finalState.children.filter(
+      (child) => child.status !== "succeeded",
+    ).length;
     const failure =
       failedChildren > 0
         ? `All ${failedChildren} specialist run(s) failed to produce a result.`

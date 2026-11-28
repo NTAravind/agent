@@ -180,6 +180,55 @@ export type RunPatch = Partial<{
 }>;
 
 /**
+ * The context a run carries — the server-side facts about *who* is running.
+ *
+ * The agent, the thread and the task are never taken from a model or a
+ * request body: they are read from the run row.
+ */
+export type RunContextRow = {
+  user_id: string;
+  agent_id: string | null;
+  work_task_id: string | null;
+  thread_id: string | null;
+  model: string | null;
+  tz: string | null;
+};
+
+/** Reads the context of one run (null when the run does not exist). */
+export async function loadRunContext(
+  runId: string,
+): Promise<RunContextRow | null> {
+  const { data } = await supabaseAdmin()
+    .from("agent_runs")
+    .select("user_id, agent_id, work_task_id, thread_id, model, tz")
+    .eq("id", runId)
+    .maybeSingle();
+  return (data as RunContextRow | null) ?? null;
+}
+
+/**
+ * Links a run to the work task it executes.
+ *
+ * The link is what makes the task's status follow the run. It is written
+ * once, when a delegation creates the root task of its tree — the run's own
+ * task is never changed afterwards.
+ */
+export async function linkRunToTask(
+  runId: string,
+  taskId: string,
+  userId: string,
+): Promise<void> {
+  const { error } = await supabaseAdmin()
+    .from("agent_runs")
+    .update({ work_task_id: taskId })
+    .eq("id", runId)
+    .eq("user_id", userId);
+  if (error) {
+    console.warn("[agent/runs] could not link the run to its task:", error.message);
+  }
+}
+
+/**
  * The task-sync phase each run status implies (undefined = nothing to sync).
  *
  * `queued` and `cancelled` are absent on purpose: a queued run has not
