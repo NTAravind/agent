@@ -12,6 +12,7 @@ import {
 import { resolveTaskThreadScope } from "@/lib/agent/task-thread";
 import { parseIdempotencyKey, runStartStatus } from "@/lib/agent/idempotency";
 import { persistRunTranscript } from "@/lib/agent/run-persistence";
+import { postTaskCompleteCard } from "@/lib/agent/task-complete";
 import { loadThreadContext } from "@/lib/agent/thread-context";
 import {
   bindThreadToAgent,
@@ -474,6 +475,9 @@ export async function POST(request: Request) {
         await persistRunTranscript(run.id);
       }
       if (result.status === "succeeded" || result.status === "failed") {
+        // The completion card of a finished work task (Phase 3A). Inline runs
+        // skip the Inngest step that posts it.
+        await postTaskCompleteCard(run.id);
         await notifyRunOutcome({ runId: run.id, userId: user.id, status: result.status, result: result.result });
       }
       return Response.json({

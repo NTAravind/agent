@@ -3,6 +3,7 @@ import { step } from "inngest";
 import { resumeAgentRun } from "@/lib/agent/graph";
 import { executeRun, resumeExecution } from "@/lib/agent/execute";
 import { persistRunTranscript } from "@/lib/agent/run-persistence";
+import { postTaskCompleteCard } from "@/lib/agent/task-complete";
 import { notifyFailedRun, notifyRunOutcome } from "@/lib/agent/notifications";
 import { resumeGroupParentForChild } from "@/lib/agent/group";
 import { appendPerfRunEvent, failRun } from "@/lib/agent/runs";
@@ -139,6 +140,15 @@ export const agentRunFunction = inngest.createFunction(
       );
     }
 
+    // The completion card of a finished work task (Phase 3A). A no-op for a
+    // run without a task, and idempotent — the card's message id is derived
+    // from the run id.
+    if (result.status === "succeeded" || result.status === "failed") {
+      await step.run("post-task-complete", () =>
+        tracedStep("post-task-complete", runId, () => postTaskCompleteCard(runId)),
+      );
+    }
+
     // A routine run books its own outcome (result posted in the thread,
     // failure streak, auto-pause after three failures).
     if (routineId) {
@@ -193,6 +203,14 @@ export const approvalResumeFunction = inngest.createFunction(
     if (result.status === "succeeded") {
       await step.run("persist-run-transcript", () =>
         tracedStep("persist-run-transcript", runId, () => persistRunTranscript(runId)),
+      );
+    }
+
+    // The completion card of a finished work task (Phase 3A) — a run that
+    // only finishes after an approval decision still gets its card.
+    if (result.status === "succeeded" || result.status === "failed") {
+      await step.run("post-task-complete", () =>
+        tracedStep("post-task-complete", runId, () => postTaskCompleteCard(runId)),
       );
     }
 
