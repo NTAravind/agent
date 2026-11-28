@@ -5,6 +5,26 @@ import { selectRunDispatch } from "@/lib/agent/dispatch";
 import { listPendingByRunTree } from "@/lib/approvals";
 import { updateRun } from "@/lib/agent/runs";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { syncRunTask } from "@/lib/work-tasks/run-sync";
+
+/**
+ * Reconciles the run's work task on a resume entry (data-model §6.3).
+ *
+ * Whatever happened while the run was parked, the task converges *before*
+ * the run continues: the reconciler derives the status from durable state,
+ * so a retry or a crash recovery recomputes the same value. Best-effort — a
+ * task-sync failure must never block the resume itself.
+ */
+export async function reconcileTaskOnResume(
+  runId: string,
+  sync: (input: { runId: string; phase: "resume" }) => Promise<unknown> = syncRunTask,
+): Promise<void> {
+  try {
+    await sync({ runId, phase: "resume" });
+  } catch (error) {
+    console.warn("[agent/execute] work-task sync failed on resume:", error);
+  }
+}
 
 /**
  * Entry point for every durable agent run — picks the graph for the run's
@@ -83,6 +103,10 @@ export async function resumeExecution(input: {
     .eq("user_id", input.userId)
     .maybeSingle();
   if (!run) return { status: "cancelled" };
+
+  // A resume reconciles the run's task on entry — before the resume decides
+  // what to do with the parked run (and before it can return early).
+  await reconcileTaskOnResume(input.runId);
 
   const row = run as {
     status: string;

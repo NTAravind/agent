@@ -355,10 +355,20 @@ export type ReconcileResult = {
  * The reconciler only writes what it may decide (the derived, automatic
  * statuses). A decision that belongs to the lead — reviving a failed task —
  * is reported, not taken.
+ *
+ * `options.expectedFrom` narrows the source statuses the derived write may
+ * start from (default: every live status). The run-success sync uses it so a
+ * decision the lead already took while the run was finishing
+ * (`awaiting_review` on gaps, `failed` on an unusable result) is never
+ * overwritten by the raw derive: the conditional update simply matches
+ * nothing and the writer reports a stale no-op.
  */
 export async function reconcileWorkTask(
   taskId: string,
   store: WorkTaskStore = supabaseWorkTaskStore,
+  options: {
+    expectedFrom?: readonly WorkTaskStatus[];
+  } = {},
 ): Promise<ReconcileResult> {
   const task = await store.get(taskId);
   if (!task) throw new WorkTaskNotFoundError(taskId);
@@ -375,7 +385,7 @@ export async function reconcileWorkTask(
       {
         taskId,
         to: derived.target,
-        expectedFrom: [...LIVE_WORK_TASK_STATUSES],
+        expectedFrom: [...(options.expectedFrom ?? LIVE_WORK_TASK_STATUSES)],
         actor: "reconciler",
       },
       store,

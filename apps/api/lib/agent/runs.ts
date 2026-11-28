@@ -5,12 +5,37 @@ import type { AgentFinding } from "@/lib/agent/state";
 import { loadAgentSummaries } from "@/lib/agents";
 import type { PerfTraceEvent } from "@/lib/perf";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import {
+  syncRunTask,
+  type RunTaskSyncPhase,
+  type RunTaskSyncResult,
+} from "@/lib/work-tasks/run-sync";
 
 /**
  * Persistence for agent runs and their timeline events.
  * Written by the graph nodes as the run progresses; read by the API routes
  * that power the timeline UI.
+ *
+ * Run status and work-task status are kept in step: every run status write
+ * syncs the run's work task through the Phase 2 single writer
+ * (`lib/work-tasks/run-sync.ts`). A run without a task is untouched.
  */
+
+/** The Supabase client the run persistence uses (injectable for tests). */
+export type RunClient = ReturnType<typeof supabaseAdmin>;
+
+/** The task sync the run lifecycle makes (injectable for tests). */
+export type TaskSyncer = (input: {
+  runId: string;
+  phase: RunTaskSyncPhase;
+  userId?: string;
+}) => Promise<RunTaskSyncResult>;
+
+/** The optional collaborators of the run persistence. */
+export type RunDeps = {
+  client?: RunClient;
+  sync?: TaskSyncer;
+};
 
 /**
  * A run could not be created.
@@ -29,7 +54,8 @@ export class RunCreationError extends Error {
   }
 }
 
-export async function createRun(input: {
+/** What one run creation needs. */
+export type CreateRunInput = {
   userId: string;
   goal: string;
   threadId?: string | null;
@@ -53,26 +79,49 @@ export async function createRun(input: {
   idempotencyKey?: string | null;
   /** Bounded prior-conversation context for a Task Mode turn. */
   threadContext?: Record<string, unknown> | null;
-}): Promise<{ id: string; status: RunStatus }> {
-  const { data, error } = await supabaseAdmin()
+  /**
+   * The work task this run executes (Phase 2 `0024`). Null for every run
+   * that is not task-backed — the link is what makes the task's status
+   * follow the run.
+   */
+  workTaskId?: string | null;
+};
+
+/**
+ * The row a run insert writes.
+ *
+ * Pure, so the task link is provable without a database: a task-backed run
+ * carries `work_task_id`, every other run leaves it null.
+ */
+export function runInsertRow(input: CreateRunInput): Record<string, unknown> {
+  return {
+    user_id: input.userId,
+    goal: input.goal,
+    thread_id: input.threadId ?? null,
+    agent_id: input.agentId ?? null,
+    parent_run_id: input.parentRunId ?? null,
+    status: "queued",
+    model: input.model ?? null,
+    tz: input.tz ?? "Asia/Kolkata",
+    ...(input.routineId ? { routine_id: input.routineId } : {}),
+    ...(input.scheduledFor ? { scheduled_for: input.scheduledFor } : {}),
+    ...(input.groupId ? { group_id: input.groupId } : {}),
+    ...(input.idempotencyKey ? { idempotency_key: input.idempotencyKey } : {}),
+    ...(input.threadContext ? { thread_context: input.threadContext } : {}),
+    ...(input.workTaskId ? { work_task_id: input.workTaskId } : {}),
+    group_context: input.groupContext ?? {},
+    group_depth: input.groupDepth ?? 0,
+  };
+}
+
+export async function createRun(
+  input: CreateRunInput,
+  deps: RunDeps = {},
+): Promise<{ id: string; status: RunStatus }> {
+  const client = deps.client ?? supabaseAdmin();
+  const { data, error } = await client
     .from("agent_runs")
-    .insert({
-      user_id: input.userId,
-      goal: input.goal,
-      thread_id: input.threadId ?? null,
-      agent_id: input.agentId ?? null,
-      parent_run_id: input.parentRunId ?? null,
-      status: "queued",
-      model: input.model ?? null,
-      tz: input.tz ?? "Asia/Kolkata",
-      ...(input.routineId ? { routine_id: input.routineId } : {}),
-      ...(input.scheduledFor ? { scheduled_for: input.scheduledFor } : {}),
-      ...(input.groupId ? { group_id: input.groupId } : {}),
-      ...(input.idempotencyKey ? { idempotency_key: input.idempotencyKey } : {}),
-      ...(input.threadContext ? { thread_context: input.threadContext } : {}),
-      group_context: input.groupContext ?? {},
-      group_depth: input.groupDepth ?? 0,
-    })
+    .insert(runInsertRow(input))
     .select("id, status")
     .single();
 
@@ -130,13 +179,59 @@ export type RunPatch = Partial<{
   finished_at: string | null;
 }>;
 
-export async function updateRun(runId: string, patch: RunPatch): Promise<void> {
+/**
+ * The task-sync phase each run status implies (undefined = nothing to sync).
+ *
+ * `queued` and `cancelled` are absent on purpose: a queued run has not
+ * started (the task stays `pending` until the first node runs) and a
+ * cancellation is synced by the user path, not by the status write.
+ */
+const TASK_SYNC_BY_STATUS: Partial<Record<RunStatus, RunTaskSyncPhase>> = {
+  running: "start",
+  awaiting_approval: "park",
+  paused: "park",
+  failed: "failure",
+  succeeded: "success",
+};
+
+/**
+ * Keeps the run's work task in step with the run's status.
+ *
+ * Never breaks the run: a sync failure is logged as a run event and the run
+ * continues — the next sync (or the resume path) converges the task, because
+ * the reconciler derives the status from durable state rather than counting
+ * transitions in memory.
+ */
+export async function syncTaskAfterRunWrite(
+  runId: string,
+  status: RunStatus | undefined,
+  sync: TaskSyncer = syncRunTask,
+): Promise<void> {
+  const phase = status ? TASK_SYNC_BY_STATUS[status] : undefined;
+  if (!phase) return;
   try {
-    const { error } = await supabaseAdmin().from("agent_runs").update(patch).eq("id", runId);
+    await sync({ runId, phase });
+  } catch (error) {
+    console.warn("[agent/runs] work-task sync failed:", error);
+    await appendRunEvent(runId, "error", { message: "work_task_sync_failed" });
+  }
+}
+
+export async function updateRun(
+  runId: string,
+  patch: RunPatch,
+  deps: RunDeps = {},
+): Promise<void> {
+  const client = deps.client ?? supabaseAdmin();
+  let written = false;
+  try {
+    const { error } = await client.from("agent_runs").update(patch).eq("id", runId);
     if (error) console.warn("[agent/runs] could not update run:", error.message);
+    else written = true;
   } catch (error) {
     console.warn("[agent/runs] could not update run:", error);
   }
+  if (written) await syncTaskAfterRunWrite(runId, patch.status, deps.sync);
 }
 
 /**
@@ -147,8 +242,13 @@ export async function updateRun(runId: string, patch: RunPatch): Promise<void> {
  * transcript step would then write nothing at all — a silent loss. This
  * variant throws so the run step fails and is retried.
  */
-export async function updateRunStrict(runId: string, patch: RunPatch): Promise<void> {
-  const { data, error } = await supabaseAdmin()
+export async function updateRunStrict(
+  runId: string,
+  patch: RunPatch,
+  deps: RunDeps = {},
+): Promise<void> {
+  const client = deps.client ?? supabaseAdmin();
+  const { data, error } = await client
     .from("agent_runs")
     .update(patch)
     .eq("id", runId)
@@ -161,6 +261,8 @@ export async function updateRunStrict(runId: string, patch: RunPatch): Promise<v
   if (!data) {
     throw new Error(`Could not update run ${runId}: no row matched.`);
   }
+
+  await syncTaskAfterRunWrite(runId, patch.status, deps.sync);
 }
 
 /**
@@ -217,15 +319,28 @@ export async function getRunWithEvents(runId: string, userId: string): Promise<{
   return { run, events: events ?? [] };
 }
 
-export async function listRuns(userId: string, limit = 30): Promise<Record<string, unknown>[]> {
-  const { data } = await supabaseAdmin()
+/**
+ * The user's runs, newest first.
+ *
+ * With `taskId`, the list is narrowed to the runs of one work task (the
+ * task's own runs, in order) — the link `agent_runs.work_task_id` carries.
+ */
+export async function listRuns(
+  userId: string,
+  limit = 30,
+  deps: RunDeps & { taskId?: string | null } = {},
+): Promise<Record<string, unknown>[]> {
+  const client = deps.client ?? supabaseAdmin();
+  const base = client
     .from("agent_runs")
-    .select("id, goal, status, model, tokens_used, created_at, finished_at, agent_id, group_id")
+    .select(
+      "id, goal, status, model, tokens_used, created_at, finished_at, agent_id, group_id, work_task_id",
+    )
     .eq("user_id", userId)
     // Child runs nest under their supervisor's detail, never the top list.
-    .is("parent_run_id", null)
-    .order("created_at", { ascending: false })
-    .limit(limit);
+    .is("parent_run_id", null);
+  const query = deps.taskId ? base.eq("work_task_id", deps.taskId) : base;
+  const { data } = await query.order("created_at", { ascending: false }).limit(limit);
 
   const rows = (data ?? []) as { agent_id: string | null }[];
   const summaries = await loadAgentSummaries(rows.map((row) => row.agent_id), userId);
@@ -285,8 +400,14 @@ export async function loadRunForUser(
 export const runError = (message: string, status: number, code: string): Error =>
   Object.assign(new Error(message), { status, code });
 
-export async function cancelRun(userId: string, runId: string): Promise<void> {
-  await supabaseAdmin()
+export async function cancelRun(
+  userId: string,
+  runId: string,
+  deps: RunDeps = {},
+): Promise<void> {
+  const client = deps.client ?? supabaseAdmin();
+  const sync = deps.sync ?? syncRunTask;
+  await client
     .from("agent_runs")
     .update({ status: "cancelled", finished_at: new Date().toISOString() })
     .eq("id", runId)
@@ -294,12 +415,28 @@ export async function cancelRun(userId: string, runId: string): Promise<void> {
     .in("status", [...ACTIVE_RUN_STATUSES, "paused"]);
   // Supervisor children execute inline inside the parent's fan_out — cancelling
   // the parent must stop them too (their wrappers throw RunCancelledError).
-  await supabaseAdmin()
+  const { data: children } = await client
     .from("agent_runs")
     .update({ status: "cancelled", finished_at: new Date().toISOString() })
     .eq("parent_run_id", runId)
     .eq("user_id", userId)
-    .in("status", [...ACTIVE_RUN_STATUSES, "paused"]);
+    .in("status", [...ACTIVE_RUN_STATUSES, "paused"])
+    .select("id");
+
+  // The user's cancellation also cancels the work tasks of the run and of
+  // its children — a task exists only for task-backed runs, so the others
+  // are a no-op.
+  const cancelledRunIds = [
+    runId,
+    ...((children ?? []) as Array<{ id: string }>).map((row) => row.id),
+  ];
+  for (const id of cancelledRunIds) {
+    try {
+      await sync({ runId: id, phase: "cancel", userId });
+    } catch (error) {
+      console.warn("[agent/runs] could not cancel the work task:", error);
+    }
+  }
 }
 
 /**
