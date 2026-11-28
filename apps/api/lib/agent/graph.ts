@@ -22,6 +22,7 @@ import {
   isEmptyThreadError,
 } from "@/lib/agent/pause";
 import { getCheckpointer } from "@/lib/agent/checkpointer";
+import { ceilingFromBrief } from "@/lib/agent/brief";
 import {
   MAX_AGENT_STEPS,
   MAX_TOOL_ROUNDS_PER_STEP,
@@ -54,6 +55,7 @@ import {
 import { approvalExecutionKey, approvalInputDigest } from "@/lib/approval-digest";
 import { loadMcpToolsForRun, type McpToolRuntime } from "@/lib/mcp/tools-loader";
 import { loadSkillIndexForRun, narrowToolSet } from "@/lib/skills/load";
+import { filterByCeiling, partitionByCeiling } from "@/lib/policy/tools";
 import { currentTimeContext, DEFAULT_TIMEZONE } from "@/lib/routines/schedule";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { generateTextWithFallback } from "@/lib/models/generate";
@@ -144,6 +146,10 @@ const TOOL_LOG_CAPS: Record<string, number> = { load_skill: 8_000 };
  * Exported for the unit tests: the group-tool protection (a member turn must
  * keep `handoff_to` / `ask_agent` / `post_to_group` in every round) is a
  * contract worth pinning down.
+ *
+ * `ceiling` is the **delegation ceiling** (Phase 3A): the tools the parent
+ * granted the child. It is applied on top of everything else — the offered
+ * set is always a subset of it, and the gate refuses a call outside it.
  */
 export function toolsForStep(
   allTools: Record<string, Tool>,
@@ -152,6 +158,8 @@ export function toolsForStep(
   allow: string[] | null,
   /** Group tools stay attached for every round of a group member turn. */
   groupToolNames: readonly string[] = [],
+  /** The delegation ceiling — the child's granted tool set. */
+  ceiling: readonly string[] | null = null,
 ): Record<string, Tool> | undefined {
   // On the final forced-summary round, send NO tools — the model must write prose.
   if (round >= maxRounds) return undefined;
@@ -172,12 +180,40 @@ export function toolsForStep(
     return Object.keys(narrowed).length > 0 ? narrowed : undefined;
   }
   // First 2 rounds: full tool set. After that: core only (memory/MCP tools rarely needed late).
-  if (round < 2) return allTools;
+  if (round < 2) {
+    return narrowToCeiling(allTools, ceiling, groupToolNames);
+  }
   const filtered: Record<string, Tool> = {};
   for (const [name, tool] of Object.entries(allTools)) {
     if (CORE_TOOLS.has(name) || groupToolNames.includes(name)) filtered[name] = tool;
   }
-  return Object.keys(filtered).length > 0 ? filtered : undefined;
+  return narrowToCeiling(filtered, ceiling, groupToolNames);
+}
+
+/**
+ * The offered tools, reduced to the delegation ceiling.
+ *
+ * The group tools survive the ceiling: a group member turn is never a
+ * delegated child, and a narrowed ceiling must not break the handoff.
+ */
+function narrowToCeiling(
+  tools: Record<string, Tool>,
+  ceiling: readonly string[] | null,
+  groupToolNames: readonly string[],
+): Record<string, Tool> | undefined {
+  if (!ceiling || ceiling.length === 0) {
+    return Object.keys(tools).length > 0 ? tools : undefined;
+  }
+  const narrowed: Record<string, Tool> = {};
+  for (const name of filterByCeiling(Object.keys(tools), ceiling)) {
+    const candidate = tools[name];
+    if (candidate) narrowed[name] = candidate;
+  }
+  for (const name of groupToolNames) {
+    const candidate = tools[name];
+    if (candidate) narrowed[name] = candidate;
+  }
+  return Object.keys(narrowed).length > 0 ? narrowed : undefined;
 }
 
 export async function generateObjectWithFallback<SCHEMA extends ZodType>(options: {
@@ -259,6 +295,12 @@ type GraphDeps = {
    * child runs, which must never block their parent on a human decision.
    */
   approvalMode?: "gate" | "deny";
+  /**
+   * The delegation ceiling (Phase 3A): the tools the parent granted this
+   * run. `null` = unrestricted. A call outside the ceiling is refused by the
+   * gate — the child can never widen what it was given.
+   */
+  ceiling?: string[] | null;
   /** Progressive-disclosure skill index for this agent (name + description lines). */
   skillIndex?: string;
   /** The user's timezone — relative dates resolve against it (Phase 10). */
@@ -269,6 +311,7 @@ type GraphDeps = {
 
 function buildGraph(deps: GraphDeps) {
   const { runId, userId, usage, mcp, approvalMode = "gate" } = deps;
+  const ceiling = deps.ceiling ?? null;
   const tools = declarationTools(mcp, deps.group);
   // The group tools that are attached to this turn. They survive the late
   // round heuristic and any skill narrowing — a member turn must always be
@@ -414,6 +457,7 @@ function buildGraph(deps: GraphDeps) {
           MAX_TOOL_ROUNDS_PER_STEP,
           state.toolAllow,
           groupToolNames,
+          ceiling,
         ) as never,
         stopWhen: isStepCount(1),
         modelIds: actingModelIds,
@@ -494,6 +538,19 @@ function buildGraph(deps: GraphDeps) {
     /** Approval ids already granted in this round — one decision, one call. */
     const granted = new Set<string>();
 
+    // The delegation ceiling comes first: a tool the parent never granted is
+    // refused before the approval logic — the gate is never bypassed.
+    const { permitted, refused } = partitionByCeiling(pending, ceiling);
+    for (const call of refused) {
+      toolLog.push(
+        `→ ${call.name} is outside this run's delegation ceiling: refused. Do not retry it; work with the tools you were given.`,
+      );
+      await appendRunEvent(runId, "error", {
+        tool: call.name,
+        message: "refused — outside the delegation ceiling",
+      });
+    }
+
     // Check if a call needs approval (built-in sensitive + conditional + MCP)
     const needsApproval = async (call: ToolCallInfo): Promise<boolean> =>
       (await requiresApproval(userId, call.name, call.args as Record<string, unknown>)) ||
@@ -502,7 +559,7 @@ function buildGraph(deps: GraphDeps) {
     if (approvalMode === "deny") {
       // Supervisor child runs never park on a human: every sensitive call in
       // this round is denied up front and the model works without it.
-      for (const call of pending) {
+      for (const call of permitted) {
         if (await needsApproval(call)) {
           toolLog.push(
             `→ ${call.name} requires approval, but this run is a supervisor child: auto-denied. Do not retry it; achieve the task another way.`,
@@ -518,7 +575,7 @@ function buildGraph(deps: GraphDeps) {
     } else {
       // Process each call; park on the FIRST one that needs a decision.
       let parked = false;
-      for (const call of pending) {
+      for (const call of permitted) {
         const needs = await needsApproval(call);
         if (!needs) {
           approved.push(call);
@@ -1006,6 +1063,11 @@ export type RunAgentInput = {
   preferredModel?: string;
   /** Sensitive-tool policy; supervisor child runs pass "deny" (never park). */
   approvalMode?: "gate" | "deny";
+  /**
+   * The delegation ceiling (Phase 3A): the tools the parent granted this
+   * run. `null` = unrestricted. Enforced by the gate and by the offered set.
+   */
+  ceiling?: string[] | null;
   /** The user's timezone — relative dates in the goal resolve against it. */
   tz?: string;
   /** Group turn context (Phase 11); enables the group member tools. */
@@ -1061,6 +1123,30 @@ async function runTimeZone(runId: string): Promise<string> {
     .eq("id", runId)
     .maybeSingle();
   return (data as { tz?: string } | null)?.tz ?? DEFAULT_TIMEZONE;
+}
+
+/**
+ * The delegation ceiling of a run, restored from its task's brief.
+ *
+ * A delegated child may be resumed long after the delegation (a parked
+ * approval, a retry). The brief is the durable record of what the parent
+ * granted, so the ceiling comes back from it — never from the model.
+ */
+async function runCeiling(runId: string): Promise<string[] | null> {
+  const { data } = await supabaseAdmin()
+    .from("agent_runs")
+    .select("work_task_id")
+    .eq("id", runId)
+    .maybeSingle();
+  const taskId = (data as { work_task_id?: string | null } | null)?.work_task_id;
+  if (!taskId) return null;
+
+  const { data: task } = await supabaseAdmin()
+    .from("work_tasks")
+    .select("brief")
+    .eq("id", taskId)
+    .maybeSingle();
+  return ceilingFromBrief((task as { brief?: unknown } | null)?.brief);
 }
 
 /**
@@ -1131,6 +1217,7 @@ async function runAgentInternal(
     preferredModel: input.preferredModel,
     mcp,
     approvalMode: input.approvalMode,
+    ceiling: input.ceiling ?? null,
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: input.tz ?? (await runTimeZone(runId)),
     group: input.group,
@@ -1234,6 +1321,7 @@ async function resumeAgentRunInternal(input: {
     usage,
     preferredModel,
     mcp,
+    ceiling: await runCeiling(runId),
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: await runTimeZone(runId),
     group: groupContext ?? undefined,

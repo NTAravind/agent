@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 
 import { DELEGATION_CAPS } from "@/lib/policy/caps";
-import { effectiveTools } from "@/lib/policy/tools";
+import { briefCeiling, effectiveTools } from "@/lib/policy/tools";
 
 /**
  * The structured brief a delegated child runs on (BOT_MASTER_SPEC §4,
@@ -204,4 +204,20 @@ export function stageContextFromResults(
       (entry) =>
         `${entry.name}: ${entry.answer.slice(0, MAX_CONTEXT_LENGTH)}`,
     );
+}
+
+/**
+ * The delegation ceiling a stored brief carries.
+ *
+ * The brief is the durable record of what the parent granted, so a run that
+ * resumes long after the delegation can restore its ceiling from it. An
+ * empty list means "no restriction" (the same convention as `briefCeiling`).
+ */
+export function ceilingFromBrief(brief: unknown): string[] | null {
+  const allowed = (brief as { allowed_tools?: unknown } | null)?.allowed_tools;
+  if (!Array.isArray(allowed)) return null;
+  const names = allowed.filter(
+    (name): name is string => typeof name === "string" && name.length > 0,
+  );
+  return briefCeiling(names);
 }

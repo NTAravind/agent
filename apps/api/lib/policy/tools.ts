@@ -43,6 +43,53 @@ export function briefCeiling(
 }
 
 /**
+ * True when the delegation ceiling allows this tool.
+ *
+ * `null` / `undefined` / an empty list means *unrestricted* (the same
+ * convention as `briefCeiling`).
+ */
+export function ceilingAllows(
+  ceiling: readonly string[] | null | undefined,
+  tool: string,
+): boolean {
+  if (!ceiling || ceiling.length === 0) return true;
+  return ceiling.includes(tool);
+}
+
+/**
+ * The tools of a set that the ceiling allows.
+ *
+ * Used by `toolsForStep` — a child never even *sees* a tool its parent did
+ * not grant it.
+ */
+export function filterByCeiling(
+  names: readonly string[],
+  ceiling: readonly string[] | null | undefined,
+): string[] {
+  if (!ceiling || ceiling.length === 0) return [...names];
+  return names.filter((name) => ceiling.includes(name));
+}
+
+/**
+ * Splits the calls of one round into the permitted and the refused ones.
+ *
+ * The gate uses it before anything else: a call outside the delegation
+ * ceiling is refused — never executed, never parked on an approval.
+ */
+export function partitionByCeiling<T extends { name: string }>(
+  calls: readonly T[],
+  ceiling: readonly string[] | null | undefined,
+): { permitted: T[]; refused: T[] } {
+  const permitted: T[] = [];
+  const refused: T[] = [];
+  for (const call of calls) {
+    if (ceilingAllows(ceiling, call.name)) permitted.push(call);
+    else refused.push(call);
+  }
+  return { permitted, refused };
+}
+
+/**
  * Intersects the three permission sources of a (possibly delegated) run.
  *
  * Never widens: every tool in the result is present in each constrained
