@@ -28,6 +28,21 @@
 export type ToolAllowance = readonly string[] | null | undefined;
 
 /**
+ * The ceiling a stored brief carries.
+ *
+ * The brief's `allowed_tools` is the *stored* form: an empty list means the
+ * parent granted no restriction (the same convention `narrowToolSet` uses
+ * for a skill without a tools list). `null` means unrestricted; a non-empty
+ * list is the ceiling the child may not exceed.
+ */
+export function briefCeiling(
+  allowedTools: readonly string[] | null | undefined,
+): string[] | null {
+  if (!allowedTools || allowedTools.length === 0) return null;
+  return [...allowedTools];
+}
+
+/**
  * Intersects the three permission sources of a (possibly delegated) run.
  *
  * Never widens: every tool in the result is present in each constrained

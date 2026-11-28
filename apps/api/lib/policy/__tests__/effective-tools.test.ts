@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { effectiveTools, type ToolAllowance } from "../tools";
+import { effectiveTools, briefCeiling, type ToolAllowance } from "../tools";
 
 // --- Table-driven intersection cases (checklist 3.1) -----------------------
 
@@ -175,4 +175,19 @@ test("a tool present in only one source never survives the intersection", () => 
 test("an unconstrained source does not disturb a constrained one", () => {
   assert.deepEqual(effectiveTools(null, null, ["x", "y"]), ["x", "y"]);
   assert.deepEqual(effectiveTools(["x"], undefined, null), ["x"]);
+});
+
+// --- The stored brief ceiling ----------------------------------------------
+
+test("briefCeiling: an empty or missing list means no restriction", () => {
+  assert.equal(briefCeiling([]), null);
+  assert.equal(briefCeiling(null), null);
+  assert.equal(briefCeiling(undefined), null);
+});
+
+test("briefCeiling: a non-empty list is the ceiling", () => {
+  assert.deepEqual(briefCeiling(["web_search", "fetch_page"]), [
+    "web_search",
+    "fetch_page",
+  ]);
 });

@@ -72,6 +72,13 @@ export const TaskBriefSchema = z.object({
   memory_refs: z.array(z.string().min(1)).default([]),
   /** The skills the child may load. */
   skills: z.array(z.string().min(1)).default([]),
+  /**
+   * The items this child covers.
+   *
+   * One item for a per-item child, several for a batch-child (when the
+   * per-item fan-out does not fit the children budget).
+   */
+  items: z.array(z.string().min(1)).default([]),
   /** The tools the child may call — the delegation ceiling. */
   allowed_tools: z.array(z.string().min(1)).default([]),
   /** What "done" means. */
@@ -82,6 +89,20 @@ export const TaskBriefSchema = z.object({
   stages: z.array(TaskStageSchema).default([]),
   /** The ceilings of the task tree. */
   caps: TaskCapsSchema.prefault({}),
+  /**
+   * The most plan steps this task may take.
+   *
+   * The default mirrors the agent graph's own `MAX_AGENT_STEPS`; the server
+   * validates the value (a brief may lower it, never raise it beyond the
+   * server's own bound).
+   */
+  max_steps: z.number().int().min(1).max(50).default(10),
+  /**
+   * The most tool rounds per step.
+   *
+   * The default mirrors the agent graph's own `MAX_TOOL_ROUNDS_PER_STEP`.
+   */
+  max_tool_rounds: z.number().int().min(1).max(10).default(4),
 });
 export type TaskBrief = z.infer<typeof TaskBriefSchema>;
 
