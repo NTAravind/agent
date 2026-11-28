@@ -46,7 +46,11 @@ export async function buildSystemPrompt(
 
   if (userMessage && userMessage.trim().length > 0) {
     try {
-      memories = (await searchMemories({ userId, query: userMessage, k: 6 })).map((memory) => ({
+      // Always the shared user level: ordinary chat must never see
+      // Bot-scoped or task-scoped memory ambiently.
+      memories = (
+        await searchMemories({ userId, query: userMessage, k: 6, scope: "user" })
+      ).map((memory) => ({
         kind: memory.kind,
         content: memory.content,
       }));
@@ -58,7 +62,7 @@ export async function buildSystemPrompt(
   if (memories.length === 0) {
     // Fall back to the most recent memories when nothing matches the question.
     try {
-      memories = (await listMemories(userId, 6)).map((memory) => ({
+      memories = (await listMemories(userId, 6, { scope: "user" })).map((memory) => ({
         kind: memory.kind,
         content: memory.content,
       }));

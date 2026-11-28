@@ -1,6 +1,10 @@
-import { createHash } from "node:crypto";
-
+import { approvalInputDigest, canonicalize } from "@/lib/approval-digest";
 import { supabaseAdmin } from "@/lib/supabase/server";
+
+// The canonical digest lives in `lib/approval-digest` so the ordinary-chat
+// grants and the durable agent approvals bind arguments the same way. It is
+// re-exported here because the chat path is its original home.
+export { approvalInputDigest, canonicalize };
 
 /**
  * Ordinary-chat approval grants.
@@ -52,34 +56,6 @@ export type ApprovalGrantStore = {
 
 /** How long an issued approval stays usable. */
 const GRANT_TTL_MS = 24 * 60 * 60 * 1000;
-
-/**
- * Canonical JSON: object keys are sorted recursively so two structurally equal
- * inputs always produce the same digest regardless of key order.
- */
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (value && typeof value === "object") {
-    const source = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(source).sort()) {
-      out[key] = canonicalize(source[key]);
-    }
-    return out;
-  }
-  return value;
-}
-
-/** Stable digest of a tool input. */
-export function approvalInputDigest(input: unknown): string {
-  let serialized: string;
-  try {
-    serialized = JSON.stringify(canonicalize(input ?? {})) ?? "{}";
-  } catch {
-    serialized = String(input);
-  }
-  return createHash("sha256").update(serialized).digest("hex");
-}
 
 /** The state of one grant, independent of how it is stored. */
 export type ApprovalGrantState = {

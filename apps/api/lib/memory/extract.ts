@@ -106,7 +106,7 @@ export async function extractMemories(
 
   const suggestedTasks = await createSuggestedTasks(userId, tasks);
   const resultCounts = memories.length
-    ? await upsertMemories(userId, memories, { similar: 0.92 })
+    ? await upsertMemories(userId, memories, { similar: 0.92, scope: "user" })
     : { inserted: 0, skipped: 0 };
 
   return { ...resultCounts, suggestedTasks };

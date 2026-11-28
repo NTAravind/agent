@@ -1,0 +1,132 @@
+# Phase 1 — Migration plan
+
+Documentation only — **no SQL files are created in this phase.** Ordered steps for Phases 2–5. Conventions from the repo: migrations live in `db/migrations/`, applied via `supabase db push` or the SQL editor (`0005:3`, `db/apply.sql:2`); every migration is written idempotently (`if not exists`, `drop policy if exists`); new public tables end with `notify pgrst, 'reload schema'` (pattern in `0008:306`, `0015:70`, `0016:231`, `0017:107`, `0018:470`) or the Data API will not expose them.
+
+Numbering continues from `0022_run_thread_context.sql`; timestamped files (`2026…`) are also accepted in this repo.
+
+| # | File | Phase | What |
+|---|---|---|---|
+| 1 | `0023_work_tasks.sql` | 2 | `work_tasks` table, indexes, **select-only RLS** |
+| 2 | `0024_agent_runs_work_task_id.sql` | 2 | link runs → tasks |
+| 3 | `0025_memories_scope.sql` | 2 | memory scope columns + scope-aware retrieval paths |
+| 4 | `0026_approvals_args_digest.sql` | 2 | approval argument binding + consume marker (D-A) |
+| 5 | `0027_agent_roster.sql` | 3 | delegation roster (ADR §5) |
+| 6 | `0028_routines_work_task.sql` | 4 | routine → task → run |
+| 7 | `0029_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) |
+| 8 | `0030_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback |
+| 9 | — | 6/7 | no migration expected (only if Q15 needs a marker → `0031_*`) |
+
+> **Phase 2 moves (decided after this plan was written):** step 4 (`0026`, the approval argument binding) is built in **Phase 2**, not Phase 3 (D-A). Step 6 stays Phase 4 but **without** `routines.group_id` — a routine targets a Bot and Phase 4 creates one `work_task` per fire (D-C).
+
+---
+
+## Step 1 — `0023_work_tasks.sql` (Phase 2)
+
+- Create `work_tasks` per `data-model.md` §2 — columns `id, user_id, agent_id, root_task_id, parent_task_id, stage, depends_on, idempotency_key, conversation_id, routine_id, objective, brief, plan, status, result, completion_criteria, revision_count, started_at, finished_at, created_at, updated_at` — plus the indexes from §2 (including GIN on `depends_on` and the partial unique `(user_id, idempotency_key)`).
+- **RLS: authenticated clients get SELECT only.** Enable RLS, create only `work_tasks_select_own` (`for select using (user_id = auth.uid())`), and `revoke insert, update, delete on table work_tasks from authenticated, anon`. No insert/update/delete policies exist. All writes go through the service role (`supabaseAdmin()`), which bypasses RLS.
+- `update_updated_at_column()` trigger (already defined in `0018:14-20` — do not redefine).
+- `notify pgrst, 'reload schema'`.
+- **Reversible:** `drop table work_tasks` (nothing references it yet).
+- **Backfill:** none.
+- **Production risk:** low for the table itself. **The security-critical part is the grant revoke**: Supabase grants DML on public tables to `authenticated` by default, so a table without an explicit revoke is writable by any user-JWT client *even with RLS enabled* — and `status`/`result`/`brief.allowed_tools` must never be client-writable (they encode the approval gate and the delegation ceiling). Symptom of a missing revoke: a client `update` succeeds instead of failing with `42501`.
+- **Mandatory test:** a user-JWT client must fail on `update` and `delete` (expect `42501 permission denied`); `select` of own rows succeeds; `select` of another user's rows returns nothing. Assert the policy list contains only the select policy **and** that `has_table_privilege('authenticated', 'work_tasks', 'UPDATE')` is false.
+
+## Step 2 — `0024_agent_runs_work_task_id.sql` (Phase 2)
+
+- `alter table agent_runs add column work_task_id … on delete set null` + partial index.
+- **Reversible:** `drop column work_task_id` (drops its index too).
+- **Backfill:** none — **confirmed (Q10)**: existing runs are history; linking them to invented tasks would fabricate data.
+- **Production risk:** `agent_runs` is the hot table. `add column` with no default is a catalog-only change in Postgres (fast, no rewrite). **Never** add it `NOT NULL` or with a volatile default. Test: start a Task Mode run before/after; verify `createRun` still inserts (`runs.ts:59-86`).
+
+## Step 3 — `0025_memories_scope.sql` (Phase 2)
+
+- Add `scope` (default `'user'` + CHECK), `agent_id`, `work_task_id`, the two partial indexes and the GIN-free scope lookups from `data-model.md` §4.3.
+- Update the `search_memories` / `search_notes` RPCs with a **backward-compatible** scope parameter (default `'user'`) in the same migration, so old callers behave identically.
+- **Reversible:** drop columns; restore prior RPC bodies (keep the old definitions in a comment block at the top of the migration).
+- **Backfill:** implicit via default (`scope='user'`).
+- **Production risk — highest of Steps 1–3.** An RPC signature change can break callers mid-deploy: the API process may hold the old definition while PostgREST serves the new one. Mitigations: (a) additive parameter with default, never a changed return shape; (b) apply while no runs are in flight, or accept one retry cycle; (c) test `recall_memory` / `list_memories` / `search_notes` immediately after apply. Also: the CHECK on `scope` means a future fourth scope needs a constraint swap (same pattern as `0014:10-12`).
+
+### 3a. Every access path on `memories` and the predicate it needs
+
+The RPCs are **not** the whole surface. Verified today: exactly three direct `.from("memories")` statements exist (`search.ts:197`, `search.ts:212`, `search.ts:248`); every other path funnels through the helpers below. Each one must carry a scope predicate, or bot/task rows leak into user-level lists and search.
+
+| # | Path | Where | Statement today | Predicate to add |
+|---|---|---|---|---|
+| 1 | Semantic search (RPC) | `lib/knowledge/search.ts:95` → RPC `search_memories` (`0003:105`) | `rpc(p_user_id, query_embedding, k)` | new `p_scope` param, default `'user'`; callers pass explicitly |
+| 2 | Near-duplicate check inside `upsertMemories` | `search.ts:236` → RPC `search_memories` | `rpc(...)` | pass the **same scope** — dedupe *within* scope, never across scopes (a bot-scope fact must not be suppressed by a user-scope twin) |
+| 3 | `listMemories` (direct select) | `search.ts:195-201` | `select … eq("user_id", userId)` | add `eq("scope", scope ?? "user")` |
+| 4 | `deleteMemory` (direct delete) | `search.ts:212` → `DELETE /api/memories/:id` (`app/api/memories/[id]/route.ts:10`) | `delete … eq("id").eq("user_id")` | add `eq("scope", "user")` — the user-level "forget" path must not silently delete bot/task rows (those have their own flows) |
+| 5 | `upsertMemories` insert | `search.ts:248` | `insert({ user_id, kind, content, … })` | write `scope` explicitly (`'user'` today; `bot`/`task` when Q6 lands) |
+| 6 | Conversation extraction | `lib/memory/extract.ts:109` (→ `upsertMemories`) | writes via the helper | `scope='user'` for chat + routine extraction; `bot`/`task` scope when durable-run extraction lands (Q6) |
+| 7 | `recall_memory` tool (agent) | `lib/agent/tools.ts:338` → `searchMemories` | helper | `scope='user'` today; Phase 2/3 adds an explicit scope argument for Bot/task callers |
+| 8 | `recall_memory` / `save_memory` tools (chat) | `lib/tools/knowledge.ts:73,92` | helpers | `scope='user'` |
+| 9 | `list_memories` tool | `lib/agent/tools.ts:346`, `lib/tools/knowledge.ts:105` → `listMemories` | helper | `scope='user'` |
+| 10 | Memories UI list | `app/api/memories/route.ts:8` → `listMemories` | helper | `scope='user'` — bot/task memories get their own Bot-scoped view, not this list |
+| 11 | Chat system prompt | `lib/chat/system-prompt.ts:49` (search), `:61` (list) | helpers | **always** `scope='user'` — ordinary chat must never see Bot/task-scoped memory ambiently |
+| 12 | Canvas refresh | `lib/canvases.ts:154` → `searchMemories` | helper | `scope='user'` (its source was a user-level recall) |
+| 13 | Group privacy filter | `lib/groups/privacy.ts:15-16` | strips `recall_memory`/`list_memories` for private models | orthogonal — unchanged; scope predicates still apply underneath |
+| 14 | Vault sync | `lib/vault/github.ts` | touches `notes`/`note_chunks` only | no `memories` access (verified) |
+
+**Rule:** a scope argument that defaults to `'user'` everywhere it is not explicitly set. No caller can accidentally widen by forgetting it; only an explicit scope can.
+
+## Step 4 — `0026_approvals_args_digest.sql` (Phase 2 — moved by D-A)
+
+- Add nullable `args_digest` + index `(run_id, tool_name, args_digest)`, and **`consumed_at timestamptz`** (the post-execution consume marker, ADR §8).
+- `args_digest` = the same canonical SHA-256 used by `approvalInputDigest` (`approval-grant.ts:73-81`), computed server-side when the row is created.
+- The execution idempotency key `K = sha256(run_id | tool_name | args_digest)` is **derived at runtime, not stored** — it is reproducible from the row.
+- **Reversible:** drop columns/index.
+- **Backfill:** none. New rows get the digest; pending legacy rows (`NULL`) use the fallback lookup until the 24 h TTL drains them (`approvals.ts:74`). Fallback removal is a **later, separate** migration (Step 8) — never in the same deploy as the code that reads it.
+- **Production risk:** low; index build on a small table. Risk is *code* ordering: deploy readers-tolerant-of-NULL first, then writers-that-set-digest, then the cleanup migration.
+
+## Step 5 — `0027_agent_roster.sql` (Phase 3) — from ADR §5
+
+- Create `agent_roster (id, user_id, agent_id, owner_agent_id, created_at)` — unique `(owner_agent_id, agent_id)`, index `(agent_id)`, FKs to `agents` (`on delete cascade`, matching `agent_skills`/`group_members` — a deleted Bot's roster rows go with it) and `auth.users` (`on delete cascade`).
+- **RLS: this is user-editable *configuration*** (like `agents`), so unlike `work_tasks` it gets own-row insert/update/delete policies — the distinction the addendum draws is config vs. execution state. The *effect* of a roster (which delegation is allowed) is still enforced server-side at delegation time, never by the client.
+- **Backfill:** none — a supervisor with **no roster rows keeps the open pool** (today's `loadSpecialists`, `supervisor.ts:498-505`), which is the transitional rule in ADR §5 (final default = **Q19**).
+- **Reversible:** `drop table agent_roster`.
+- **Production risk:** low for the schema; the *behavioral* risk is a supervisor that accidentally gains roster rows and silently loses access to specialists — delegation then fails with "target not in roster". Test both directions (empty roster = legacy pool; roster = exactly those Bots).
+
+## Step 6 — `0028_routines_work_task.sql` (Phase 4)
+
+- Behavior-only change in `fireRoutine` (`scheduler.ts:116`): insert `work_task` first, then the run with `work_task_id`. **No `routines.group_id`** (D-C): a routine targets a Bot; Phase 4 creates one `work_task` per fire.
+- **Reversible:** code revert (no column is added).
+- **Backfill:** none — past routine runs stay task-less.
+- **Production risk:** the unique `(routine_id, scheduled_for)` idempotency anchor (`scheduler.ts:150-172`) must stay on `agent_runs`. Creating a task *before* the run introduces a failure window (task created, run insert fails) — create both in one transaction or accept an orphan `pending` task swept by a status-timeout. Test: `check-routines.ts` scenario 5 (exactly-once fire) must stay green.
+
+## Step 7 — `0029_workspace.sql` (Phase 5)
+
+- Create private bucket `workspace` + bucket policies mirroring `0002:81-89` / `0011:14-22` (foldername[1] = uid), `workspace_files` table with **select-only RLS** (`data-model.md` §3), `notify pgrst`.
+- **Revoke DML** on `workspace_files` from `authenticated, anon` — `status='kept'` means the file passed the run-end Review Files approval (a gated sensitive action); a client-side update would bypass that gate, and a client-side delete would erase the review trail.
+- Quota/TTL constants live in code (env: `WORKSPACE_TTL_HOURS`, `WORKSPACE_USER_QUOTA_BYTES`), not in the table.
+- **Reversible:** drop policies, table, bucket (objects under the bucket go with it — accept that only during review-window cleanup, or `update … set status='discarded'` first).
+- **Backfill:** none (no workspace exists).
+- **Production risk:** storage RLS mistakes are the classic silent failure — a permissive policy exposes objects cross-user. Mandatory tests: (a) user A cannot `GET` user B's object path (same style as the existing bucket policies); (b) a user-JWT client cannot `update`/`delete` `workspace_files` rows (`42501`); (c) `status` can only become `kept` through the approval path (service role). Second risk: Free-tier 1 GB — the purge job must run before real traffic, else writes start failing mid-run (assessment R-4).
+
+## Step 8 — `0030_approvals_drop_legacy_lookup.sql` (Phase 5, after Step 4 + TTL drain)
+
+- Drop the `args_digest is null` fallback path in code; optionally backfill digests for decided rows if audit queries need it (not required).
+- **Precondition check:** `select count(*) from approvals where status='pending' and args_digest is null` = 0.
+- **Reversible:** code revert only.
+
+## Step 9 — Phase 6/7 (no migrations expected)
+
+Frontend screens and hardening read existing data. Only if Q15 (review inbox for routines) needs a marker column would a `0031_*` appear — decide then.
+
+---
+
+## Summary of what could break production
+
+| Step | Failure mode | Guard |
+|---|---|---|
+| 1 | **Client can write task rows** (default grants) → forged status/result/ceiling | explicit `revoke insert, update, delete … from authenticated, anon`; privilege assertion + JWT-negative test |
+| 1 | Table invisible to Data API | `notify pgrst` + smoke test |
+| 1 | Missing `root_task_id`/`stage`/`depends_on` → ADR stage model can't be expressed | columns in the same migration (no later ALTER on a live table) |
+| 2 | Slow alter on hot `agent_runs` | nullable/no-default only; never NOT NULL |
+| 3 | RPC callers break mid-deploy | additive params; verify `recall_memory`/`search_notes` after |
+| 3 | **Bot/task memory leaks into user-level lists** (raw selects skip the predicate) | the 14-row access-path table in Step 3a; checklist 2.3 + 2.8 isolation tests |
+| 4/8 | Approval lookup reads wrong row / consume races | NULL-tolerant readers first; cleanup only after TTL drain; consume is a conditional update |
+| 5 | Supervisor silently loses its specialist pool | roster-empty = open pool; two-direction test |
+| 6 | Duplicate routine occurrences | keep unique `(routine_id, scheduled_for)`; keep `check-routines.ts` green |
+| 7 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; purge job before traffic |
+
+Rollback per step is dropping the added column/table/policy — no data is destroyed by any reversal except Step 7's bucket drop (documented above).

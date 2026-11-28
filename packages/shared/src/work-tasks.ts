@@ -1,0 +1,194 @@
+import { z } from "zod";
+
+import { WorkTaskStatusSchema } from "./transitions";
+
+/**
+ * Work tasks — the durable goal behind one or more runs.
+ *
+ * A task is the *what* (objective, brief, plan, status, result); a run is the
+ * *attempt*. The task's status lives in the shared state machine
+ * (`./transitions`), so the API writer and the mobile read model can never
+ * disagree about it.
+ *
+ * No API route uses these schemas yet — they are the contract Phase 3 builds
+ * on.
+ */
+
+/**
+ * The ceilings of a task tree (Q13).
+ *
+ * The caps are written into the brief by the server and re-checked in the
+ * gate: the model can never widen them.
+ */
+export const TaskCapsSchema = z.object({
+  /** How deep the delegation tree may go. */
+  max_depth: z.number().int().min(1).max(2).default(2),
+  /** How many child tasks one parent may create in total. */
+  max_children: z.number().int().min(1).max(25).default(25),
+  /** How many children may run at the same time. */
+  max_parallel: z.number().int().min(1).max(4).default(4),
+  /** How many revisions the task may consume. */
+  max_revisions: z.number().int().min(0).max(2).default(2),
+  /** The largest plan the server accepts (64 KB). */
+  max_plan_bytes: z.number().int().min(1).max(65_536).default(65_536),
+});
+export type TaskCaps = z.infer<typeof TaskCapsSchema>;
+
+/** One stage of a task's plan. */
+export const TaskStageSchema = z.object({
+  /** The stage's name (the plan's step). */
+  name: z.string().min(1).max(200),
+  /** The stages this one waits for (their indexes in `stages`). */
+  dependsOnStages: z.array(z.number().int().min(0)).default([]),
+});
+export type TaskStage = z.infer<typeof TaskStageSchema>;
+
+/** One file of the task's workspace manifest. */
+export const TaskWorkspaceEntrySchema = z.object({
+  /** The path inside the task's workspace. */
+  path: z.string().min(1).max(500),
+  /** What the file is for. */
+  purpose: z.string().max(500).default(""),
+  /** Whether the file is an input, an output or scratch space. */
+  kind: z.enum(["input", "output", "scratch"]).default("output"),
+});
+export type TaskWorkspaceEntry = z.infer<typeof TaskWorkspaceEntrySchema>;
+
+/**
+ * The structured brief a task carries.
+ *
+ * The brief is the whole contract between the lead and a child: what to do,
+ * what the answer must look like, what the child may read, which tools it
+ * may use, and when it is done. It never carries a transcript.
+ */
+export const TaskBriefSchema = z.object({
+  /** What the task has to achieve. */
+  objective: z.string().min(1).max(4000),
+  /** The JSON schema the answer must satisfy (null = free-form). */
+  expected_output_schema: z.unknown().nullable().default(null),
+  /** The context the child needs (never the whole transcript). */
+  context: z.array(z.string().max(4000)).default([]),
+  /** The memories the child may use (ids — the scope is enforced server-side). */
+  memory_refs: z.array(z.string().min(1)).default([]),
+  /** The skills the child may load. */
+  skills: z.array(z.string().min(1)).default([]),
+  /** The tools the child may call — the delegation ceiling. */
+  allowed_tools: z.array(z.string().min(1)).default([]),
+  /** What "done" means. */
+  completion_criteria: z.record(z.string(), z.unknown()).default({}),
+  /** The files the task expects to read and to produce. */
+  workspace_manifest: z.array(TaskWorkspaceEntrySchema).default([]),
+  /** The stages of the plan, in order. */
+  stages: z.array(TaskStageSchema).default([]),
+  /** The ceilings of the task tree. */
+  caps: TaskCapsSchema.prefault({}),
+});
+export type TaskBrief = z.infer<typeof TaskBriefSchema>;
+
+/** A work task as the API and the app read it. */
+export const WorkTaskSchema = z.object({
+  id: z.string().uuid(),
+  /** The owner. */
+  userId: z.string().uuid(),
+  /** The Bot the task is assigned to (null = unassigned). */
+  agentId: z.string().uuid().nullable(),
+  /** The root of the task tree (null = this task is the root). */
+  rootTaskId: z.string().uuid().nullable(),
+  /** The task that delegated this one (null = a root task). */
+  parentTaskId: z.string().uuid().nullable(),
+  /** The stage of the parent's plan this task belongs to. */
+  stage: z.number().int().min(0).default(0),
+  /** Rare cross-task dependencies. */
+  dependsOn: z.array(z.string().uuid()).default([]),
+  /** The server-derived idempotency key. */
+  idempotencyKey: z.string().nullable(),
+  /** The conversation the task was raised in. */
+  conversationId: z.string().uuid().nullable(),
+  /** The routine that created the task. */
+  routineId: z.string().uuid().nullable(),
+  /** The human-readable goal. */
+  objective: z.string().min(1),
+  /** The structured brief. */
+  brief: TaskBriefSchema,
+  /** The plan the lead maintains. */
+  plan: z.array(z.unknown()).default([]),
+  /** The status — the shared state machine. */
+  status: WorkTaskStatusSchema,
+  /** The structured result, written once at completion. */
+  result: z.unknown().nullable(),
+  /** What "done" means. */
+  completionCriteria: z.record(z.string(), z.unknown()).default({}),
+  /** The revisions the task consumed. */
+  revisionCount: z.number().int().min(0).default(0),
+  startedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WorkTask = z.infer<typeof WorkTaskSchema>;
+
+/**
+ * What a caller asks for when it creates a task.
+ *
+ * `client_request_id` is the caller's request id: the server derives the
+ * idempotency key from it, so a retried request returns the task that was
+ * created the first time. It is never derived from the objective.
+ */
+export const WorkTaskCreateSchema = z
+  .object({
+    /** What the task has to achieve. */
+    objective: z.string().min(1).max(4000),
+    /** The Bot the task is assigned to. */
+    agentId: z.string().uuid().nullish(),
+    /** The task that delegates this one. */
+    parentTaskId: z.string().uuid().nullish(),
+    /** The root of the task tree. */
+    rootTaskId: z.string().uuid().nullish(),
+    /** The stage of the parent's plan. */
+    stage: z.number().int().min(0).max(64).optional(),
+    /** Rare cross-task dependencies. */
+    dependsOn: z.array(z.string().uuid()).optional(),
+    /** The structured brief. */
+    brief: TaskBriefSchema.optional(),
+    /** The plan. */
+    plan: z.array(z.unknown()).optional(),
+    /** What "done" means. */
+    completionCriteria: z.record(z.string(), z.unknown()).optional(),
+    /** The conversation the task was raised in. */
+    conversationId: z.string().uuid().nullish(),
+    /** The routine that created the task. */
+    routineId: z.string().uuid().nullish(),
+    /** The caller's request id — the idempotency key is derived from it. */
+    client_request_id: z.string().min(1).max(200).optional(),
+    /** The same field in the app's camelCase spelling. */
+    clientRequestId: z.string().min(1).max(200).optional(),
+  })
+  .transform((data) => ({
+    ...data,
+    client_request_id: data.client_request_id ?? data.clientRequestId,
+  }));
+export type WorkTaskCreate = z.infer<typeof WorkTaskCreateSchema>;
+
+/**
+ * A sensitive action a child run proposes instead of executing.
+ *
+ * A child never runs a sensitive external action itself: it returns the
+ * action it would like to run, the lead raises **one** batch approval for
+ * the round, and the lead executes it. `args_digest` is the canonical digest
+ * of `args` — the same digest the approval binds to, so the approval can
+ * never authorize a different call.
+ */
+export const ProposedActionSchema = z.object({
+  /** The tool the child wants to run. */
+  tool: z.string().min(1).max(200),
+  /** The arguments it would run it with. */
+  args: z.record(z.string(), z.unknown()).default({}),
+  /** The canonical digest of `args` (sha256, hex). */
+  args_digest: z.string().regex(/^[0-9a-f]{64}$/),
+  /** Why the child wants it. */
+  rationale: z.string().max(2000).default(""),
+});
+export type ProposedAction = z.infer<typeof ProposedActionSchema>;
+
+/** The proposed actions of a child run. */
+export const ProposedActionsSchema = z.array(ProposedActionSchema);

@@ -1,5 +1,7 @@
 import type { Approval, ApprovalStatus } from "@agent/shared";
 
+import { approvalInputDigest } from "@/lib/approval-digest";
+import type { ApprovalGateStore } from "@/lib/approval-gate";
 import { supabaseAdmin } from "@/lib/supabase/server";
 
 /**
@@ -9,7 +11,35 @@ import { supabaseAdmin } from "@/lib/supabase/server";
  *
  * Approvals expire (default 24h): an expired approval is treated as a denial,
  * so a forgotten card can never act silently.
+ *
+ * An approval is bound to the exact call it approves. `args_digest` is the
+ * canonical SHA-256 of the tool arguments (the same digest the ordinary-chat
+ * grants use), so approving `write_note(path=a)` never authorizes
+ * `write_note(path=b)`. `consumed_at` marks the single execution one approval
+ * authorizes; it is written after a successful execution, never by the gate.
  */
+
+/** The approval row as the API reads it. */
+export type ApprovalRow = {
+  id: string;
+  user_id: string;
+  run_id: string;
+  tool_name: string | null;
+  args: unknown;
+  /** Canonical digest of `args`; NULL for rows created before the binding. */
+  args_digest: string | null;
+  reason: string | null;
+  status: ApprovalStatus;
+  /** Set after the approved call executed — one decision, one execution. */
+  consumed_at: string | null;
+  decided_at: string | null;
+  created_at: string;
+  expires_at: string | null;
+};
+
+const APPROVAL_COLUMNS =
+  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, created_at, expires_at";
+
 
 /** Tools that ALWAYS require approval before execution. */
 export const SENSITIVE_TOOLS = new Set([
@@ -73,6 +103,15 @@ export async function requiresApproval(
 
 export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Creates a pending approval bound to the exact arguments of the call.
+ *
+ * The digest is computed server-side from the arguments — the model never
+ * supplies it. At most one open approval may exist per exact call
+ * (`0026`: partial unique on `(run_id, tool_name, args_digest) where status =
+ * 'pending'`); a concurrent creator that loses the race gets the existing row
+ * back instead of a duplicate.
+ */
 export async function createApproval(input: {
   userId: string;
   runId: string;
@@ -82,6 +121,7 @@ export async function createApproval(input: {
   ttlMs?: number;
 }): Promise<Approval> {
   const expiresAt = new Date(Date.now() + (input.ttlMs ?? APPROVAL_TTL_MS)).toISOString();
+  const argsDigest = approvalInputDigest(input.args);
 
   const { data, error } = await supabaseAdmin()
     .from("approvals")
@@ -90,14 +130,25 @@ export async function createApproval(input: {
       run_id: input.runId,
       tool_name: input.toolName,
       args: input.args ?? null,
+      args_digest: argsDigest,
       reason: input.reason ?? null,
       status: "pending",
       expires_at: expiresAt,
     })
-    .select("id, run_id, tool_name, args, reason, status, created_at, expires_at")
+    .select(APPROVAL_COLUMNS)
     .single();
 
   if (error || !data) {
+    // One open approval per exact call: a concurrent creator won the race.
+    if (error?.code === "23505") {
+      const existing = await findApprovalByDigest(
+        input.runId,
+        input.toolName,
+        argsDigest,
+        "pending",
+      );
+      if (existing) return existing as Approval;
+    }
     throw new Error(`Could not create the approval: ${error?.message ?? "insert failed"}`);
   }
 
@@ -107,12 +158,13 @@ export async function createApproval(input: {
 export async function getApproval(id: string): Promise<(Approval & { user_id: string }) | null> {
   const { data } = await supabaseAdmin()
     .from("approvals")
-    .select("id, user_id, run_id, tool_name, args, reason, status, created_at, expires_at")
+    .select(APPROVAL_COLUMNS)
     .eq("id", id)
     .maybeSingle();
 
   return (data as Approval & { user_id: string }) ?? null;
 }
+
 
 export async function listApprovals(
   userId: string,
@@ -121,7 +173,7 @@ export async function listApprovals(
 ): Promise<Approval[]> {
   const { data } = await supabaseAdmin()
     .from("approvals")
-    .select("id, run_id, tool_name, args, reason, status, created_at, expires_at")
+    .select(APPROVAL_COLUMNS)
     .eq("user_id", userId)
     .eq("status", status)
     .order("created_at", { ascending: false })
@@ -133,7 +185,7 @@ export async function listApprovals(
 export async function listPendingByRun(runId: string): Promise<Approval[]> {
   const { data } = await supabaseAdmin()
     .from("approvals")
-    .select("id, run_id, tool_name, args, reason, status, created_at, expires_at")
+    .select(APPROVAL_COLUMNS)
     .eq("run_id", runId)
     .eq("status", "pending")
     .order("created_at", { ascending: true });
@@ -158,7 +210,7 @@ export async function listPendingByRunTree(
   const ids = [runId, ...((children ?? []) as Array<{ id: string }>).map((row) => row.id)];
   const { data } = await supabaseAdmin()
     .from("approvals")
-    .select("id, run_id, tool_name, args, reason, status, created_at, expires_at")
+    .select(APPROVAL_COLUMNS)
     .in("run_id", ids)
     .eq("status", "pending")
     .order("created_at", { ascending: true });
@@ -167,26 +219,109 @@ export async function listPendingByRunTree(
 }
 
 /**
- * The most recent approval for (run, tool) of any status.
+ * The newest approval bound to exactly these arguments, newest first.
  *
- * The tool gate uses this to stay idempotent across interrupt resumes: on
- * resume the same row is found and its status decides, instead of creating a
- * second approval.
+ * The lookup key is `(run_id, tool_name, args_digest)`: an approval for
+ * `write_note(path=a)` is never returned for `write_note(path=b)`.
  */
-export async function findLatestApprovalForRunTool(
+export async function findApprovalByDigest(
   runId: string,
   toolName: string,
-): Promise<Approval | null> {
-  const { data } = await supabaseAdmin()
+  argsDigest: string,
+  status?: ApprovalStatus,
+): Promise<ApprovalRow | null> {
+  let query = supabaseAdmin()
     .from("approvals")
-    .select("id, run_id, tool_name, args, reason, status, created_at, expires_at")
+    .select(APPROVAL_COLUMNS)
     .eq("run_id", runId)
     .eq("tool_name", toolName)
+    .eq("args_digest", argsDigest);
+  if (status) query = query.eq("status", status);
+
+  const { data } = await query.order("created_at", { ascending: false }).limit(1);
+
+  return ((data ?? [])[0] as ApprovalRow) ?? null;
+}
+
+/**
+ * The newest approval without an argument digest, newest first.
+ *
+ * These are the rows created before the argument binding existed. They keep
+ * the old `(run, tool)` lookup until their 24 h TTL drains them; a decided
+ * legacy row may only authorize the call it was created for (the gate checks
+ * the stored arguments against the call).
+ */
+export async function findLegacyApprovalForRunTool(
+  runId: string,
+  toolName: string,
+): Promise<ApprovalRow | null> {
+  const { data } = await supabaseAdmin()
+    .from("approvals")
+    .select(APPROVAL_COLUMNS)
+    .eq("run_id", runId)
+    .eq("tool_name", toolName)
+    .is("args_digest", null)
     .order("created_at", { ascending: false })
     .limit(1);
 
-  return ((data ?? [])[0] as Approval) ?? null;
+  return ((data ?? [])[0] as ApprovalRow) ?? null;
 }
+
+/**
+ * Marks an approved row as consumed — the single execution it authorizes.
+ *
+ * The write is conditional (`id` + `consumed_at IS NULL` + `status =
+ * 'approved'`), so a retry that runs after a crash consumes the row exactly
+ * once and never re-consumes it. Returns true when this call did the
+ * consuming.
+ */
+export async function consumeApproval(id: string): Promise<boolean> {
+  const { data, error } = await supabaseAdmin()
+    .from("approvals")
+    .update({ consumed_at: new Date().toISOString() })
+    .eq("id", id)
+    .is("consumed_at", null)
+    .eq("status", "approved")
+    .select("id")
+    .maybeSingle();
+
+  if (error) {
+    console.warn("[approvals] could not consume the approval:", error.message);
+    return false;
+  }
+  return Boolean(data);
+}
+
+
+/**
+ * The gate's view of the approval storage.
+ *
+ * The rules live in `lib/approval-gate` (pure, testable); this is the
+ * Supabase-backed implementation the graph uses.
+ */
+export const supabaseApprovalGateStore: ApprovalGateStore = {
+  findByDigest: ({ runId, toolName, argsDigest }) =>
+    findApprovalByDigest(runId, toolName, argsDigest),
+  findLegacy: ({ runId, toolName }) => findLegacyApprovalForRunTool(runId, toolName),
+  create: async (input) =>
+    (await createApproval({
+      userId: input.userId,
+      runId: input.runId,
+      toolName: input.toolName,
+      args: input.args,
+      reason: input.reason,
+    })) as ApprovalRow,
+  expire: async (id) => {
+    const { error } = await supabaseAdmin()
+      .from("approvals")
+      .update({ status: "expired", decided_at: new Date().toISOString() })
+      .eq("id", id)
+      .eq("status", "pending");
+    if (error) {
+      console.warn("[approvals] could not expire the approval:", error.message);
+    }
+  },
+};
 
 /**
  * Records the user's decision. Expired-at-decision-time approvals are stored

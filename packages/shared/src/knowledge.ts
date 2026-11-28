@@ -45,6 +45,21 @@ export const MemorySchema = z.object({
 
 export type Memory = z.infer<typeof MemorySchema>;
 
+/**
+ * The scope a memory belongs to.
+ *
+ * - `user` — the shared level: what the user told the assistant. Every
+ *   user-level path (ordinary chat, the memories list, the canvas refresh,
+ *   the agent's recall) reads exactly this scope.
+ * - `bot` — what one Bot learned; only that Bot's runs may read it.
+ * - `task` — what one work task learned; only that task's runs may read it.
+ *
+ * A caller that does not say which scope it wants gets `user` — a scope can
+ * only ever be widened explicitly.
+ */
+export const MemoryScopeSchema = z.enum(["user", "bot", "task"]);
+export type MemoryScope = z.infer<typeof MemoryScopeSchema>;
+
 export const VaultStatusSchema = z.object({
   repo: z.string(),
   configured: z.boolean(),

@@ -394,17 +394,20 @@ sequenceDiagram
   participant DB as approvals
   participant User as Expo
   participant Inngest as approval-resume
+  participant Exec as tool_exec
 
   Act->>Gate: pendingCalls
-  Gate->>DB: createApproval (pending, 24h TTL)
+  Gate->>DB: createApproval (pending, args_digest, 24h TTL)
   Gate->>Gate: interrupt({ approvalId })
   Note over Gate: run status = awaiting_approval
   User->>DB: POST /api/approvals/:id
   User->>Inngest: approval/decided
   Inngest->>Gate: Command({ resume: true })
-  Gate->>DB: findLatestApprovalForRunTool
+  Gate->>DB: find by (run, tool, args_digest)
   alt approved
-    Gate->>Gate: pendingCalls kept
+    Gate->>Exec: pendingCalls kept (approval id attached)
+    Exec->>Exec: run the tool
+    Exec->>DB: consumed_at = now() (conditional)
   else denied / expired
     Gate->>Act: toolLog denial, no retry
   end
@@ -413,6 +416,15 @@ sequenceDiagram
 Source of truth is the **row**, not `Command`’s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, some routine fires) auto-denies without parking.
 
 Sensitive set (`apps/api/lib/approvals.ts`): `write_note`, `delete_task`, `delete_event`, `delete_routine`. Conditional: `update_task` / `update_event` if the row is user-created or unverifiable.
+
+**An approval is bound to one exact call** (Phase 2):
+
+- The row carries `args_digest` — the canonical SHA-256 of the tool arguments (`apps/api/lib/approval-digest.ts`, the same digest the chat grants use). The gate looks the row up by `(run_id, tool_name, args_digest)`, newest first: approving `write_note(path=a)` never authorizes `write_note(path=b)`.
+- **One decision authorizes one execution.** The gate never writes `consumed_at`; the exec node does, *after* the tool ran, with a conditional update (`WHERE id = ? AND consumed_at IS NULL`). A later identical call finds the row consumed and needs a new approval.
+- A denied row stays denied. An expired pending row denies the call that hits it and the next call opens a fresh request (the partial unique index only covers `pending` rows).
+- **Retry safety:** the approval is consumed *after* the side effect, so a crash in between would re-run the tool. Creation-shaped tools de-duplicate on `K = sha256(run_id | tool_name | args_digest)` — derived at runtime, never stored; the effect ledger is a `run_events` row of type `tool_effect`. A retry replays the recorded effect instead of creating a second row.
+- Rows created before the binding (no digest) keep the old `(run, tool)` lookup while they are pending; once decided, such a row only authorizes the call whose arguments match the ones it was created with.
+- A second sensitive call in the same round is **deferred** (no card, not executed) instead of running unchecked.
 
 ### 7.2 Ordinary chat: HMAC + grant
 
@@ -423,6 +435,17 @@ Sensitive set (`apps/api/lib/approvals.ts`): `write_note`, `delete_task`, `delet
 5. `execute` consumes `pending → consumed` atomically. Replay / wrong thread / connection change / expiry fail.
 
 Signature proves **what**; the grant proves **where and once**.
+
+### 7.3 Work-task status: one writer
+
+`work_tasks.status` (and `started_at` / `finished_at` / `revision_count`) is written by **exactly one** module: `apps/api/lib/work-tasks/status.ts`.
+
+- The transition table is **data** in `packages/shared/src/transitions.ts` (`WORK_TASK_TRANSITIONS`) — the API and the app read the same table.
+- `transitionWorkTask({ taskId, to, expectedFrom, actor, runId? })` is **one conditional update** (`WHERE id = ? AND status = ANY(expectedFrom)`): the same call again is a no-op, a stale expectation is a no-op (never an error), an illegal transition is a typed error.
+- The actor decides who may act: `service` / `reconciler` observe, `lead` and `child` act on the tasks they own (a child only on its own), `user` may only cancel, `client` may never write (the table grants clients SELECT only).
+- A revision (`failed → running`, `awaiting_review → running`) is budgeted: `revision_count` may not reach `max_revisions_per_task` (default 2).
+
+**Not wired into the graph yet** — Phase 2 only builds the writer and the storage; the supervisor and the run lifecycle use it in Phase 3.
 
 ---
 
@@ -568,6 +591,10 @@ apps/api/lib/inngest/{client,events,functions}.ts
 apps/api/lib/mcp/{tools-loader,chat-tools}.ts
 apps/api/lib/chat/{stream,approval-grant}.ts
 apps/api/lib/approvals.ts
+apps/api/lib/approval-digest.ts   canonical args digest (durable + chat)
+apps/api/lib/approval-gate.ts     the gate's decision rules (pure)
+apps/api/lib/approval-exec.ts     effect ledger + consume after the effect
+apps/api/lib/work-tasks/          status writer + storage (not wired yet)
 apps/api/lib/models/{fallback,generate,registry,capability}.ts
 apps/api/app/api/agents/run/route.ts
 apps/api/app/api/chat/...
@@ -582,11 +609,12 @@ apps/api/app/api/chat/...
 3. **Parked statuses are not failures.** Catch `RunPausedError`, `RunCancelledError`, and LangGraph interrupts; return them so Inngest does not `failRun`.
 4. **Answer then transcript.** Never write the chat row as the only copy of the result.
 5. **Group member ≠ supervisor graph.** Dispatch must stay `group-member` → `runAgent`.
-6. **Approval resume reads the DB row.** Do not trust `Command` payload for allow/deny.
+6. **Approval resume reads the DB row.** Do not trust `Command` payload for allow/deny. The row is looked up by `(run, tool, args_digest)` — one decision authorizes one execution, and only the exec node may write `consumed_at`.
 7. **Pause + pending approval:** restore `awaiting_approval`; do not `invoke(null)`.
 8. **Skills only narrow.** Intersection of current ∩ available ∩ declared.
 9. **Tool output is untrusted.** It must not change the allow-list except via the explicit `load_skill` intersection.
 10. **Private context stays on `private_ok` chains.** Group handoff/consult to a non-private target is refused, not sanitized.
+11. **`work_tasks.status` has one writer.** `apps/api/lib/work-tasks/status.ts` — no other module may write the status, the timestamps or the revision counter.
 
 ---
 

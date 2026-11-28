@@ -70,7 +70,13 @@ export function buildKnowledgeTools(context: KnowledgeToolContext) {
         k: z.number().int().min(1).max(20).optional(),
       }),
       execute: async ({ query, k }) => {
-        const memories = await searchMemories({ userId: context.userId, query, k: k ?? 8 });
+        // The shared user level — ordinary chat never sees Bot/task memory.
+        const memories = await searchMemories({
+          userId: context.userId,
+          query,
+          k: k ?? 8,
+          scope: "user",
+        });
         return {
           memories: memories.map((memory) => ({
             kind: memory.kind,
@@ -89,9 +95,12 @@ export function buildKnowledgeTools(context: KnowledgeToolContext) {
         content: z.string().min(3).describe("One self-contained statement."),
       }),
       execute: async ({ kind, content }) => {
-        const result = await upsertMemories(context.userId, [
-          { kind, content: content.trim(), sourceThreadId: context.threadId ?? null },
-        ]);
+        // The write scope comes from the caller's context, not from the model.
+        const result = await upsertMemories(
+          context.userId,
+          [{ kind, content: content.trim(), sourceThreadId: context.threadId ?? null }],
+          { scope: "user" },
+        );
         return { stored: result.inserted > 0, skipped: result.skipped > 0 };
       },
     }),
@@ -102,7 +111,9 @@ export function buildKnowledgeTools(context: KnowledgeToolContext) {
         limit: z.number().int().min(1).max(50).optional(),
       }),
       execute: async ({ limit }) => {
-        const memories = await listMemories(context.userId, limit ?? 20);
+        const memories = await listMemories(context.userId, limit ?? 20, {
+          scope: "user",
+        });
         return {
           memories: memories.map((memory) => ({ kind: memory.kind, content: memory.content })),
         };

@@ -151,7 +151,14 @@ export async function refreshCanvas(userId: string, canvas: CanvasRow): Promise<
           })),
         });
       } else if (source.kind === "recall_memory") {
-        const memories = await searchMemories({ userId, query: source.query, k: 8 });
+        // The canvas source was a user-level recall: it stays in the shared
+        // user level.
+        const memories = await searchMemories({
+          userId,
+          query: source.query,
+          k: 8,
+          scope: "user",
+        });
         results.set(source.id, {
           kind: "recall_memory",
           matches: memories.map((memory) => ({ kind: memory.kind, content: memory.content })),

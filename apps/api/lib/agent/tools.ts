@@ -49,7 +49,34 @@ export type ToolCallInfo = {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /**
+   * The approval this call runs under, set by the tool gate.
+   *
+   * It travels with the call through the checkpoint, so the exec node knows
+   * which approval to consume after a successful execution — and a retry that
+   * re-enters at `tool_exec` consumes the same row.
+   */
+  approvalId?: string;
 };
+
+/**
+ * Internal tools that create a row.
+ *
+ * They de-duplicate on the execution idempotency key `K`, so a retry after a
+ * crash cannot create the same row twice. Tools that write by a natural key
+ * (`write_note` is path-keyed, `delete_*` no-ops, `update_*` upserts) do not
+ * need it, and external tools (MCP) are never de-duplicated this way.
+ */
+export const CREATION_SHAPED_TOOLS = new Set([
+  "create_task",
+  "create_event",
+  "create_routine",
+]);
+
+/** True for the internal tools that create a row. */
+export function isCreationShaped(name: string): boolean {
+  return CREATION_SHAPED_TOOLS.has(name);
+}
 
 const queryArg = z.object({ query: z.string().min(2) });
 
@@ -335,7 +362,14 @@ export async function executeToolCall(
 
     case "recall_memory": {
       const parsed = queryArg.parse(args);
-      const memories = await searchMemories({ userId: context.userId, query: parsed.query, k: 8 });
+      // The shared user level: a Bot's or a task's memory is never recalled
+      // here, and the model cannot ask for another scope.
+      const memories = await searchMemories({
+        userId: context.userId,
+        query: parsed.query,
+        k: 8,
+        scope: "user",
+      });
       return {
         memories: memories.map((memory) => ({ kind: memory.kind, content: memory.content })),
       };
@@ -343,7 +377,9 @@ export async function executeToolCall(
 
     case "list_memories": {
       const parsed = z.object({ limit: z.number().int().optional() }).parse(args ?? {});
-      const memories = await listMemories(context.userId, parsed.limit ?? 20);
+      const memories = await listMemories(context.userId, parsed.limit ?? 20, {
+        scope: "user",
+      });
       return { memories: memories.map((memory) => ({ kind: memory.kind, content: memory.content })) };
     }
 
@@ -351,9 +387,12 @@ export async function executeToolCall(
       const parsed = z
         .object({ kind: z.enum(["fact", "preference", "decision", "task"]), content: z.string().min(3) })
         .parse(args);
-      const result = await upsertMemories(context.userId, [
-        { kind: parsed.kind, content: parsed.content.trim(), sourceThreadId: null },
-      ]);
+      // The write scope comes from the run context, never from the model.
+      const result = await upsertMemories(
+        context.userId,
+        [{ kind: parsed.kind, content: parsed.content.trim(), sourceThreadId: null }],
+        { scope: "user" },
+      );
       return { stored: result.inserted > 0, skipped: result.skipped > 0 };
     }
 

@@ -128,6 +128,11 @@ export const RunEventTypeSchema = z.enum([
   "error",
   /** Phase 0 performance telemetry; only emitted when PERF_TRACE=1. */
   "perf",
+  /**
+   * A recorded side effect, keyed by the execution idempotency key. Internal
+   * only — it is what makes a retry after a crash run the tool at most once.
+   */
+  "tool_effect",
 ]);
 
 export type RunEventType = z.infer<typeof RunEventTypeSchema>;
@@ -212,8 +217,12 @@ export const ApprovalSchema = z.object({
   run_id: z.string().uuid(),
   tool_name: z.string().nullable(),
   args: z.unknown().nullable(),
+  /** Canonical digest of `args` — the approval is bound to these arguments. */
+  args_digest: z.string().nullable().optional(),
   reason: z.string().nullable(),
   status: ApprovalStatusSchema,
+  /** Set after the approved call executed (one decision, one execution). */
+  consumed_at: z.string().nullable().optional(),
   created_at: z.string(),
   expires_at: z.string().nullable(),
 });
