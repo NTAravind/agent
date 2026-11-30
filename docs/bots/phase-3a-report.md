@@ -195,7 +195,9 @@ db/migrations/0027_agent_roster.sql    the delegation roster
 
 ## 9. The differences between the spec and the code (for your sign-off)
 
-The repo rule is "if the code and the spec disagree, ask, then update the spec". Two differences remain **open**:
+**Both items were signed off and applied on 2026-12-01 (the start of Phase 3B):** ADR §7 now states that children always run in `deny` — the mode split is withdrawn, a child's sensitive call becomes a proposal and the parent raises one batch approval — and BOT_MASTER_SPEC §12 line 136 now reads "…primary plus Research, Website Analysis, Outreach, **with the independent verify step**". The text below is kept as filed at Phase 3A completion.
+
+The repo rule is "if the code and the spec disagree, ask, then update the spec". Two differences were **open** at Phase 3A completion:
 
 1. **The child approval mode.** ADR §7 / checklist 3.11 say a child of a **user-initiated** run defaults to `gate` (a human is present). The Phase 3A decision in this session is that **every child runs with `deny`**, because D-B (the child's sensitive action becomes a `proposed_action` that the lead executes as one batch approval) is **Phase 3B**. Until 3B lands, a child cannot perform a sensitive external action at all — the lead must do it. Either ADR §7 §"Decision" is amended to say "Phase 3A: deny; Phase 3B: gate + proposed_actions", or the behaviour changes.
 2. **The spec wording for the verification.** BOT_MASTER_SPEC §12 line 136 lists "Verification" among the deterministic suite's runs. The ADR reads it as the independent **verify step** (not a fifth specialist). The proposed wording — "primary plus Research, Website Analysis, Outreach, **with the independent verify step**" — is still unratified.

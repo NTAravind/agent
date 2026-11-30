@@ -133,7 +133,7 @@ Work history is derived from `work_tasks`, `agent_runs`, `run_events`, approvals
 
 ## 12. Testing
 
-- **Deterministic suite:** mock model and mock tools drive the Bangalore scenario (primary plus Research, Website Analysis, Outreach, Verification). No live web.
+- **Deterministic suite:** mock model and mock tools drive the Bangalore scenario (primary plus Research, Website Analysis, Outreach, with the independent verify step). No live web.
 - **Live smoke test:** separate, opt-in.
 - Cover: parent/child links, independent Bot execution, memory isolation, permission ceiling (child cannot exceed parent), approval handling and argument binding, batch approval, pause/resume, retry idempotency, crash recovery (kill mid-run, resume), routine execution in deny/queue mode, cross-user isolation (DB, Storage, workspace), file review and TTL purge, private-file access by non-private members, frontend updates.
 - Website Analysis without a browser backend must degrade to `fetch_page`, state what it could not check, and never invent UX findings.

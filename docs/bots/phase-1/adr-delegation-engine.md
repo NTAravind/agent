@@ -105,19 +105,19 @@ Checklist 4.3/4.4 gain roster validation: delegation to a Bot outside the roster
 - **Several primary Bots already work today:** dispatch is per-run (each run reads its own agent's flag), so two supervisors both run their own runs; each thread binds to one. What does *not* exist is UI/config to present "primary Bots" — Phase 6 material.
 - Rejected: an enum role (`lead | specialist | member`) — every query touching `is_supervisor` changes, and it buys nothing the boolean lacks. Rejected: a per-thread "lead" column — thread-level leadership is already implied by which agent a run was created with.
 
-## 7. Child approval mode and how parallel approvals surface (Q4)
+## 7. Child approval mode and how approvals surface (Q4)
 
-**Decision: keep the recommended mode split** — children of a *user-initiated* run default to `gate` (a human is present); children of an *unattended* run (routine-originated) inherit `deny`/`queue` per the routine's `approval_mode`. The **ceiling is independent of mode**: mode decides whether an allowed-but-sensitive call waits; the ceiling decides whether it may ever run.
+**Decision (amended, Phase 3B): children always run in `deny` mode — no exceptions.** The original mode split — children of a *user-initiated* run defaulting to `gate`, children of an *unattended* run inheriting `deny`/`queue` — is **withdrawn**: a delegated child never parks on a human, whatever the parent's mode. Its sensitive call is recorded as a proposal (D-B below) and the child continues to a terminal state. The **ceiling is independent of mode**: the ceiling decides whether a tool may ever run; `deny` decides that an allowed-but-sensitive call in a child becomes a proposal instead of an execution.
 
 **Phase 2 decision (D-B) — children never execute sensitive external actions.** A child run that wants to run a sensitive external tool does **not** run it: it returns a `proposed_action` (`tool`, `args`, `args_digest`, `rationale`). The parent (lead) collects the proposals of the round, raises **one** batch approval for them, and executes the approved calls itself. A child therefore never holds an approval of its own, and the approval a human sees belongs to the parent run.
 
-**Surfacing parallel children's approvals:**
+**Surfacing: one batch on the parent, never a child's own approval.**
 
-1. Each parked child is its own `awaiting_approval` run with its own approval row (child `run_id`).
-2. `GET /api/approvals?status=pending` is already **user-wide** (`approvals/route.ts:8-15`), so every parallel child's approval lands in the global inbox (Q16) — no new query needed.
-3. The parent surfaces as one paused run: a parked child throws `RunPausedError`, pausing the parent (`supervisor.ts:382`); `listPendingByRunTree(parentRunId)` already returns approvals of direct children (`approvals.ts:149-167`), so the parent timeline shows *"paused — N approvals pending"*.
-4. Siblings already running keep running (`Promise.allSettled`, `supervisor.ts:264-383`) until they finish or park themselves. Deciding an approval resumes that child; the parent resumes from `fan_out` (idempotent reuse by index) once all children are terminal.
-5. One decision never unblocks a different child: approvals are keyed per run (and, after Q2's `args_digest`, per arguments) — parallel children cannot consume each other's approvals.
+1. A child never becomes `awaiting_approval`: its sensitive calls become proposals and it runs to a terminal state, carrying `proposed_actions` in `work_task.result`.
+2. The parent raises one approval row **per proposal** (digest-bound, Phase 2 semantics), all sharing a `batch_id`, and parks **once** — a single interrupt for the whole batch.
+3. The batch lands in the user-wide inbox (`GET /api/approvals?status=pending`, Q16). Every item is individually decidable (`approve | deny`, plus an "all" shorthand); an unknown or foreign item id rejects the whole request.
+4. On decision the parent executes the approved proposals itself, in proposal order, through the normal `tool_gate → tool_exec` path — §8's consume-after-exec and `K` de-duplication unchanged, keyed per `args_digest`, so one approval never authorizes another.
+5. Siblings already running keep running (`Promise.allSettled`) until they finish; since no child ever waits on a decision, one decision never unblocks or blocks a sibling.
 
 ## 8. Approval consumption point (Q2 addendum)
 
