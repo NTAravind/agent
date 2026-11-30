@@ -9,7 +9,14 @@ import {
 import { generateText, isStepCount, Output, tool, type Tool } from "ai";
 import { z, type ZodType } from "zod";
 
+import type { ProposedAction } from "@agent/shared";
+
 import { appendPerfRunEvent, appendRunEvent, failRun, updateRun, updateRunStrict } from "@/lib/agent/runs";
+import {
+  processDeniedCalls,
+  storeProposedActions,
+  type ProposalArgSchema,
+} from "@/lib/agent/proposals";
 import {
   formatThreadContext,
   type ThreadContext,
@@ -316,6 +323,12 @@ type GraphDeps = {
    * delegation. The rule is the server's, and the gate enforces it.
    */
   forbiddenTools?: readonly string[];
+  /**
+   * The work task this run is bound to (Phase 3B). A delegated child's
+   * proposals are stored on it when the run succeeds; a run without a task
+   * records proposals in state only.
+   */
+  workTaskId?: string | null;
   /** Progressive-disclosure skill index for this agent (name + description lines). */
   skillIndex?: string;
   /** The user's timezone — relative dates resolve against it (Phase 10). */
@@ -328,7 +341,31 @@ function buildGraph(deps: GraphDeps) {
   const { runId, userId, usage, mcp, approvalMode = "gate" } = deps;
   const ceiling = deps.ceiling ?? null;
   const forbiddenTools = deps.forbiddenTools ?? [];
+  const workTaskId = deps.workTaskId ?? null;
   const tools = declarationTools(mcp, deps.group, forbiddenTools);
+
+  /**
+   * The tool's args schema when the server has one (Phase 3B proposals).
+   *
+   * Built-in and group tools carry zod; MCP tools arrive as a JSON schema
+   * with no server-side validator, so they return null and their args are
+   * accepted as-is (the AI SDK passes those through unvalidated too).
+   */
+  const schemaFor = (toolName: string): ProposalArgSchema | null => {
+    const candidate = (tools[toolName] as { inputSchema?: unknown } | undefined)
+      ?.inputSchema as { safeParse?: unknown } | undefined;
+    return candidate && typeof candidate.safeParse === "function"
+      ? (candidate as ProposalArgSchema)
+      : null;
+  };
+
+  /** The server's rationale for a sensitive call — the model never writes it. */
+  const rationaleFor = (call: { name: string }): string => {
+    const mcpTool = mcp?.tools.get(call.name);
+    return mcpTool
+      ? `MCP tool "${mcpTool.externalToolId}" from ${mcpTool.serverName} requested by the agent`
+      : "Sensitive tool requested by the agent";
+  };
   // The group tools that are attached to this turn. They survive the late
   // round heuristic and any skill narrowing — a member turn must always be
   // able to hand off, consult or post progress.
@@ -551,6 +588,8 @@ function buildGraph(deps: GraphDeps) {
     const pending = [...state.pendingCalls];
     const toolLog: string[] = [];
     const approved: ToolCallInfo[] = [];
+    /** Proposals recorded in this round (Phase 3B). */
+    const proposed: ProposedAction[] = [];
     /** Approval ids already granted in this round — one decision, one call. */
     const granted = new Set<string>();
 
@@ -587,20 +626,25 @@ function buildGraph(deps: GraphDeps) {
       (mcp?.requiresApproval(call.name) ?? false);
 
     if (approvalMode === "deny") {
-      // Supervisor child runs never park on a human: every sensitive call in
-      // this round is denied up front and the model works without it.
-      for (const call of permitted) {
-        if (await needsApproval(call)) {
-          toolLog.push(
-            `→ ${call.name} requires approval, but this run is a supervisor child: auto-denied. Do not retry it; achieve the task another way.`,
-          );
-          await appendRunEvent(runId, "error", {
-            tool: call.name,
-            message: "auto-denied (supervisor child run)",
-          });
-        } else {
-          approved.push(call);
-        }
+      // A delegated child never parks and never executes a sensitive call
+      // itself (ADR §7 amended, Phase 3B): the call is recorded as a
+      // proposal and the child keeps working. The lead raises one batch
+      // approval for the round and executes what the human approves —
+      // through this same gate, on the lead's own run.
+      const processed = await processDeniedCalls({
+        calls: permitted,
+        needsApproval,
+        schemaFor,
+        rationaleFor,
+        childTaskId: workTaskId,
+        childRunId: runId,
+        ceiling,
+      });
+      approved.push(...processed.approved);
+      proposed.push(...processed.proposals);
+      toolLog.push(...processed.logLines);
+      for (const event of processed.events) {
+        await appendRunEvent(runId, event.type, event.payload);
       }
     } else {
       // Process each call; park on the FIRST one that needs a decision.
@@ -714,11 +758,13 @@ function buildGraph(deps: GraphDeps) {
     await nodeEvent("tool_gate", "node_end", {
       approved: approved.length,
       denied: toolLog.length,
+      ...(proposed.length > 0 ? { proposed: proposed.length } : {}),
     });
 
     return {
       pendingCalls: approved,
       toolLog,
+      ...(proposed.length > 0 ? { proposedActions: proposed } : {}),
     };
   };
 
@@ -1037,6 +1083,31 @@ async function finalizeRun(
       tokens_used: tokens + (await persistedTokensUsed(runId)),
       finished_at: new Date().toISOString(),
     });
+
+    // Phase 3B: a child's proposals land on its work task only when the
+    // attempt succeeded. A failed or revised attempt never reaches this
+    // point, so only a child's final successful attempt counts. Best-effort:
+    // a storage failure must not fail a run that already has its answer
+    // (the caller logs `proposal_store_failed` through the event below).
+    if (finalState.proposedActions.length > 0) {
+      try {
+        const stored = await storeProposedActions({
+          runId,
+          proposals: finalState.proposedActions,
+        });
+        if (stored.duplicates > 0 || stored.overCap > 0) {
+          await appendRunEvent(runId, "error", {
+            message: `proposals dropped — ${stored.duplicates} duplicate, ${stored.overCap} over the cap`,
+          });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await appendRunEvent(runId, "error", {
+          message: `proposal_store_failed — ${truncate(message, 200)}`,
+        });
+      }
+    }
+
     return {
       status: "succeeded",
       result: finalState.result,
@@ -1169,6 +1240,7 @@ async function runTimeZone(runId: string): Promise<string> {
 async function runPolicy(runId: string): Promise<{
   ceiling: string[] | null;
   isChild: boolean;
+  workTaskId: string | null;
 }> {
   const { data } = await supabaseAdmin()
     .from("agent_runs")
@@ -1179,7 +1251,8 @@ async function runPolicy(runId: string): Promise<{
     | { parent_run_id?: string | null; work_task_id?: string | null }
     | null;
   const isChild = Boolean(row?.parent_run_id);
-  if (!row?.work_task_id) return { ceiling: null, isChild };
+  const workTaskId = row?.work_task_id ?? null;
+  if (!row?.work_task_id) return { ceiling: null, isChild, workTaskId };
 
   const { data: task } = await supabaseAdmin()
     .from("work_tasks")
@@ -1189,6 +1262,7 @@ async function runPolicy(runId: string): Promise<{
   return {
     ceiling: ceilingFromBrief((task as { brief?: unknown } | null)?.brief),
     isChild,
+    workTaskId,
   };
 }
 
@@ -1269,6 +1343,7 @@ async function runAgentInternal(
     approvalMode: input.approvalMode,
     ceiling,
     forbiddenTools,
+    workTaskId: policy.workTaskId,
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: input.tz ?? (await runTimeZone(runId)),
     group: input.group,
@@ -1378,6 +1453,7 @@ async function resumeAgentRunInternal(input: {
     mcp,
     ceiling: policy.ceiling,
     forbiddenTools: policy.isChild ? CHILD_FORBIDDEN_TOOLS : [],
+    workTaskId: policy.workTaskId,
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: await runTimeZone(runId),
     group: groupContext ?? undefined,

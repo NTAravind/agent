@@ -1,7 +1,7 @@
 import { runAgent, type RunAgentInput } from "@/lib/agent/graph";
 import { runSupervisor } from "@/lib/agent/supervisor";
 import { runGroup } from "@/lib/agent/group";
-import { selectRunDispatch } from "@/lib/agent/dispatch";
+import { selectRunDispatch, resolveApprovalMode } from "@/lib/agent/dispatch";
 import { listPendingByRunTree } from "@/lib/approvals";
 import { updateRun } from "@/lib/agent/runs";
 import { supabaseAdmin } from "@/lib/supabase/server";
@@ -70,6 +70,13 @@ export async function executeRun(
     agentId,
     isSupervisor,
   });
+  // A delegated child always runs in `deny` (ADR §7, Phase 3B) — including
+  // on a resume, which used to fall back to `gate` and could park it.
+  const approvalMode = resolveApprovalMode({
+    kind,
+    isChild: Boolean(parentRunId),
+    requested: input.approvalMode,
+  });
   if (kind === "group" && groupId) {
     return runGroup({ ...input, groupId });
   }
@@ -77,12 +84,12 @@ export async function executeRun(
     // A member turn is always the existing single-agent graph, even when the
     // member itself is a Supervisor agent. Approval-gated group turns must not
     // silently switch to Supervisor's auto-deny child policy.
-    return runAgent({ ...input, approvalMode: input.approvalMode ?? "gate" });
+    return runAgent({ ...input, approvalMode });
   }
   if (kind === "supervisor") {
-    return runSupervisor(input);
+    return runSupervisor({ ...input, approvalMode });
   }
-  return runAgent(input);
+  return runAgent({ ...input, approvalMode });
 }
 
 /**

@@ -1,5 +1,8 @@
 import { Annotation } from "@langchain/langgraph";
 
+import type { ProposedAction } from "@agent/shared";
+
+import { mergeProposalState } from "@/lib/agent/proposals";
 import type { ToolCallInfo } from "@/lib/agent/tools";
 import type { GroupHandoff } from "@/lib/groups/types";
 
@@ -71,6 +74,17 @@ export const AgentState = Annotation.Root({
   awaitingApprovalId: Annotation<string | null>({
     reducer: (_prev, next) => next ?? _prev,
     default: () => null,
+  }),
+  /**
+   * Sensitive calls recorded as proposals (Phase 3B): a delegated child
+   * never executes them and never parks — the gate appends them here and the
+   * run stores them on its work task when it succeeds. The reducer dedupes
+   * by `(tool, args_digest)` and caps the list, so a re-entered gate cannot
+   * duplicate or balloon them.
+   */
+  proposedActions: Annotation<ProposedAction[]>({
+    reducer: (prev, next) => mergeProposalState(prev, next),
+    default: () => [],
   }),
   /**
    * Skill-driven tool allowlist: null = not narrowed yet. Set by tool_exec

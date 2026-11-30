@@ -208,6 +208,14 @@ export const ProposedActionSchema = z.object({
   args_digest: z.string().regex(/^[0-9a-f]{64}$/),
   /** Why the child wants it. */
   rationale: z.string().max(2000).default(""),
+  /**
+   * The child task the proposal was recorded on (null when the proposing run
+   * has no task). The batch the lead raises is scoped to one root task, so
+   * every proposal must say where it came from.
+   */
+  child_task_id: z.string().min(1).nullable().default(null),
+  /** The child run that proposed it — the attempt whose ideas these are. */
+  child_run_id: z.string().min(1).default(""),
 });
 export type ProposedAction = z.infer<typeof ProposedActionSchema>;
 
