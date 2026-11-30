@@ -38,7 +38,7 @@ export type ApprovalRow = {
 };
 
 const APPROVAL_COLUMNS =
-  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, created_at, expires_at";
+  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, batch_id, created_at, expires_at";
 
 
 /** Tools that ALWAYS require approval before execution. */
@@ -118,6 +118,11 @@ export async function createApproval(input: {
   toolName: string;
   args: unknown;
   reason?: string;
+  /**
+   * The decision batch this approval joins (Phase 3B). The lead raises one
+   * batch per round of a delegated task; every item shares this id.
+   */
+  batchId?: string | null;
   ttlMs?: number;
 }): Promise<Approval> {
   const expiresAt = new Date(Date.now() + (input.ttlMs ?? APPROVAL_TTL_MS)).toISOString();
@@ -132,6 +137,7 @@ export async function createApproval(input: {
       args: input.args ?? null,
       args_digest: argsDigest,
       reason: input.reason ?? null,
+      batch_id: input.batchId ?? null,
       status: "pending",
       expires_at: expiresAt,
     })
@@ -153,6 +159,27 @@ export async function createApproval(input: {
   }
 
   return data as Approval;
+}
+
+/**
+ * The approvals of one decision batch, oldest first (Phase 3B).
+ *
+ * One delegated round raises one batch: the lead raises one approval per
+ * proposal, all sharing `batch_id`, and the mobile inbox shows them as one
+ * card. Ordinary approvals (no batch) are not returned here.
+ */
+export async function listBatchApprovals(
+  batchId: string,
+  userId: string,
+): Promise<Approval[]> {
+  const { data } = await supabaseAdmin()
+    .from("approvals")
+    .select(APPROVAL_COLUMNS)
+    .eq("batch_id", batchId)
+    .eq("user_id", userId)
+    .order("created_at", { ascending: true });
+
+  return (data ?? []) as Approval[];
 }
 
 export async function getApproval(id: string): Promise<(Approval & { user_id: string }) | null> {

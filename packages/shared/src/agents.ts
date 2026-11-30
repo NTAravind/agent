@@ -223,6 +223,14 @@ export const ApprovalSchema = z.object({
   status: ApprovalStatusSchema,
   /** Set after the approved call executed (one decision, one execution). */
   consumed_at: z.string().nullable().optional(),
+  /**
+   * The decision batch this approval belongs to (Phase 3B). One delegated
+   * round raises one batch: the approvals of that round share this id and
+   * are decided together. NULL for approvals raised outside a batch
+   * (ordinary chat, routines).
+   */
+  batch_id: z.string().uuid().nullable().optional(),
+  decided_at: z.string().nullable().optional(),
   created_at: z.string(),
   expires_at: z.string().nullable(),
 });
