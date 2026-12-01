@@ -9,6 +9,10 @@ import { updateRun } from "@/lib/agent/runs";
  *
  * Records the decision and emits `approval/decided`, which resumes the
  * parked run (approve → the tool executes; deny → the agent re-plans).
+ *
+ * A batch item is **not** decidable here (Phase 3B): it belongs to the
+ * round's batch and is decided only through `POST /api/approvals/batch/:id`,
+ * so a single-item decision can never resume a batch with half of it open.
  */
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
@@ -23,7 +27,18 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       );
     }
 
-    const { status, approval } = await decideApproval(user.id, id, body.decision);
+    const { status, approval, blocked } = await decideApproval(user.id, id, body.decision);
+    if (blocked === "batch") {
+      return Response.json(
+        {
+          error: {
+            code: "conflict",
+            message: "This approval belongs to a batch — decide it at POST /api/approvals/batch/:batchId.",
+          },
+        },
+        { status: 409 },
+      );
+    }
     if (!approval) {
       return Response.json(
         { error: { code: "not_found", message: "No such approval." } },

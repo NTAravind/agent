@@ -100,6 +100,7 @@ function batchRows(
     status,
     expires_at: expiresAt,
     created_at: new Date().toISOString(),
+    flagged: false,
   }));
 }
 
@@ -122,6 +123,7 @@ function fakeDeps(store: ApprovalBatchStore, options: { resumes?: number } = {})
   const interrupts: unknown[] = [];
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const nodeEvents: string[] = [];
+  const notifications: Array<{ batchId: string; items: number; flagged?: number }> = [];
   let resumes = options.resumes ?? 0;
 
   const deps: ApproveActionsDeps = {
@@ -137,6 +139,9 @@ function fakeDeps(store: ApprovalBatchStore, options: { resumes?: number } = {})
       parked.push(runId);
     },
     store,
+    notify: async (input) => {
+      notifications.push({ batchId: input.batchId, items: input.items, ...(input.flagged ? { flagged: input.flagged } : {}) });
+    },
     interrupt: (value) => {
       interrupts.push(value);
       if (resumes > 0) {
@@ -147,19 +152,23 @@ function fakeDeps(store: ApprovalBatchStore, options: { resumes?: number } = {})
     },
   };
 
-  return { deps, parked, interrupts, events, nodeEvents };
+  return { deps, parked, interrupts, events, nodeEvents, notifications };
 }
 
 describe("the approve-actions step", () => {
   it("raises one row per proposal on one batch and parks exactly once", async () => {
     const proposals = makeProposals(10);
     const { store, inserts } = fakeStore({ proposals });
-    const { deps, parked, interrupts, events } = fakeDeps(store);
+    const { deps, parked, interrupts, events, notifications } = fakeDeps(store);
 
     await assert.rejects(
       () => runApproveActions({ rootTaskId: ROOT_TASK }, deps),
       (error) => error instanceof Parked,
     );
+
+    // One push for the whole batch — never one per item.
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].items, 10);
 
     // One insert statement, ten rows, one shared batch id.
     assert.equal(inserts.length, 1);

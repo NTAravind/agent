@@ -37,6 +37,7 @@ import {
   type RootOutcome,
 } from "@/lib/agent/delegation-outcome";
 import { primeMobileModel } from "@/lib/models/catalog";
+import { notifyBatchApproval } from "@/lib/agent/notifications";
 import { loadSpecialistPool, type SpecialistPool } from "@/lib/agent/roster";
 import { declarations } from "@/lib/agent/tools";
 import { briefCeiling } from "@/lib/policy/tools";
@@ -297,6 +298,14 @@ export type ApproveActionsDeps = {
   store?: ApprovalBatchStore;
   /** Graph interrupt (default: LangGraph's — it throws on the parking pass). */
   interrupt?: (value: unknown) => unknown;
+  /** One "review these actions" push for the batch (default: notifications). */
+  notify?: (input: {
+    userId: string;
+    runId: string;
+    batchId: string;
+    items: number;
+    flagged?: number;
+  }) => Promise<void>;
 };
 
 /**
@@ -320,6 +329,7 @@ export async function runApproveActions(
   const parkRun =
     deps.parkRun ?? ((id: string) => updateRun(id, { status: "awaiting_approval" }));
   const interruptFn = deps.interrupt ?? ((value: unknown) => interrupt(value));
+  const notify = deps.notify ?? notifyBatchApproval;
 
   await nodeEvent("approve_actions", "node_start");
   if (!state.rootTaskId) {
@@ -364,6 +374,18 @@ export async function runApproveActions(
         items: batch.rows.length,
         message: "batch approval raised",
       });
+      // One push for the whole batch — best-effort, it never blocks the park.
+      try {
+        await notify({
+          userId,
+          runId,
+          batchId: batch.batchId,
+          items: batch.summary.total - batch.summary.flagged,
+          ...(batch.summary.flagged > 0 ? { flagged: batch.summary.flagged } : {}),
+        });
+      } catch (error) {
+        console.warn("[supervisor] could not send the batch approval push:", error);
+      }
     }
     interruptFn({ batchId: batch.batchId });
 

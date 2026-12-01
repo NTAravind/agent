@@ -69,6 +69,7 @@ function fakeStore(options: { now?: number } = {}): FakeStore {
         decided_at: null,
         created_at: new Date(now + counter).toISOString(),
         expires_at: new Date(now + 86_400_000).toISOString(),
+        flagged: false,
       };
       rows.push(row);
       return row;
@@ -101,6 +102,7 @@ function legacyRow(args: unknown, status: ApprovalRow["status"]): ApprovalRow {
     decided_at: null,
     created_at: new Date(now - 1_000).toISOString(),
     expires_at: new Date(now + 86_400_000).toISOString(),
+    flagged: false,
   };
 }
 

@@ -35,10 +35,15 @@ export type ApprovalRow = {
   decided_at: string | null;
   created_at: string;
   expires_at: string | null;
+  /** Verification flagged this item (Phase 3B) — never decidable inline. */
+  flagged: boolean;
 };
 
+/** The Supabase client the approval reads/writes use (injectable in tests). */
+export type ApprovalClient = ReturnType<typeof supabaseAdmin>;
+
 const APPROVAL_COLUMNS =
-  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, batch_id, created_at, expires_at";
+  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, batch_id, created_at, expires_at, flagged";
 
 
 /** Tools that ALWAYS require approval before execution. */
@@ -182,8 +187,11 @@ export async function listBatchApprovals(
   return (data ?? []) as Approval[];
 }
 
-export async function getApproval(id: string): Promise<(Approval & { user_id: string }) | null> {
-  const { data } = await supabaseAdmin()
+export async function getApproval(
+  id: string,
+  deps: { client?: ApprovalClient } = {},
+): Promise<(Approval & { user_id: string }) | null> {
+  const { data } = await (deps.client ?? supabaseAdmin())
     .from("approvals")
     .select(APPROVAL_COLUMNS)
     .eq("id", id)
@@ -353,21 +361,35 @@ export const supabaseApprovalGateStore: ApprovalGateStore = {
 /**
  * Records the user's decision. Expired-at-decision-time approvals are stored
  * as expired (denied). Returns the effective status.
+ *
+ * A **batch item is refused here** (Phase 3B): it belongs to a batch and may
+ * only be decided through `POST /api/approvals/batch/:batchId`, so no other
+ * path can decide (or resume) part of a batch. The refusal is reported as
+ * `blocked: "batch"` with no write.
  */
 export async function decideApproval(
   userId: string,
   id: string,
   decision: "approve" | "deny",
-): Promise<{ status: ApprovalStatus; approval: (Approval & { user_id: string }) | null }> {
-  const approval = await getApproval(id);
+  deps: { client?: ApprovalClient } = {},
+): Promise<{
+  status: ApprovalStatus;
+  approval: (Approval & { user_id: string }) | null;
+  blocked?: "batch";
+}> {
+  const approval = await getApproval(id, deps);
   if (!approval || approval.user_id !== userId) {
     return { status: "denied", approval: null };
+  }
+
+  if (approval.batch_id) {
+    return { status: "denied", approval: null, blocked: "batch" };
   }
 
   const expired = approval.expires_at ? new Date(approval.expires_at).getTime() < Date.now() : false;
   const status: ApprovalStatus = expired ? "expired" : decision === "approve" ? "approved" : "denied";
 
-  const { error } = await supabaseAdmin()
+  const { error } = await (deps.client ?? supabaseAdmin())
     .from("approvals")
     .update({ status, decided_at: new Date().toISOString() })
     .eq("id", id)

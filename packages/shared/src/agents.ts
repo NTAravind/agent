@@ -231,6 +231,12 @@ export const ApprovalSchema = z.object({
    */
   batch_id: z.string().uuid().nullable().optional(),
   decided_at: z.string().nullable().optional(),
+  /**
+   * Verification flagged this item (Phase 3B): it is shown in its own list
+   * on the batch card, is not decidable, and is never executed by the lead.
+   * FALSE for approvals raised outside a batch.
+   */
+  flagged: z.boolean().optional(),
   created_at: z.string(),
   expires_at: z.string().nullable(),
 });

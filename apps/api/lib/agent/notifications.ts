@@ -50,3 +50,40 @@ export async function notifyFailedRun(runId: string): Promise<void> {
     await notifyRunOutcome({ runId, userId: run.user_id, status: "failed" });
   }
 }
+
+/**
+ * One push for the whole batch the lead raised (Phase 3B) — never one per
+ * item: the user gets a single "review these actions" notification and the
+ * inbox shows one card. Best-effort like every other notification.
+ */
+export async function notifyBatchApproval(input: {
+  userId: string;
+  runId: string;
+  batchId: string;
+  /** How many items need a decision (flagged items are not included). */
+  items: number;
+  flagged?: number;
+}): Promise<void> {
+  try {
+    await sendPush(input.userId, [
+      {
+        title:
+          input.items === 1
+            ? "1 action needs your approval"
+            : `${input.items} actions need your approval`,
+        body:
+          input.flagged && input.flagged > 0
+            ? `The agent wants to run ${input.items} sensitive call${input.items === 1 ? "" : "s"}; ${input.flagged} more were flagged for review.`
+            : `The agent wants to run ${input.items} sensitive call${input.items === 1 ? "" : "s"}. They stay parked until you decide.`,
+        data: {
+          type: "approval-batch",
+          batchId: input.batchId,
+          runId: input.runId,
+        },
+      },
+    ]);
+  } catch (error) {
+    // Notification delivery is best-effort and must not change the run result.
+    console.warn("[agent/notifications] could not send batch approval push:", error);
+  }
+}
