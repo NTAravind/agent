@@ -300,7 +300,15 @@ describe("the supervisor graph's approval wiring", () => {
       ),
     );
     assert.ok(graph.includes('.addEdge("verify", "approve_actions")'));
-    assert.ok(graph.includes('.addEdge("approve_actions", "merge")'));
+    // A decided batch's approved items go through the tool round first;
+    // nothing to execute merges directly (Phase 3B, step 5).
+    assert.ok(
+      graph.includes(
+        '.addConditionalEdges("approve_actions", (state: SupervisorStateType) =>',
+      ),
+    );
+    assert.ok(graph.includes('state.pendingCalls.length > 0 ? "tool_gate" : "merge"'));
+    assert.ok(graph.includes('.addEdge("merge", END)'));
   });
 
   it("runs the tested step, with one interrupt call site for the whole batch", () => {

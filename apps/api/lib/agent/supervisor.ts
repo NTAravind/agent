@@ -8,14 +8,17 @@ import {
   hasInterrupts,
   invokeGraph,
   isGraphInterrupt,
+  makeToolNodes,
   makeUsageSink,
   persistedTokensUsed,
   runAgent,
+  runPolicy,
   truncate,
   type RunAgentInput,
   type UsageSink,
 } from "@/lib/agent/graph";
 import {
+  approvedCallsOf,
   raiseApprovalBatch,
   type ApprovalBatchStore,
   type BatchItem,
@@ -38,9 +41,10 @@ import {
 } from "@/lib/agent/delegation-outcome";
 import { primeMobileModel } from "@/lib/models/catalog";
 import { notifyBatchApproval } from "@/lib/agent/notifications";
+import { loadMcpToolsForRun, type McpToolRuntime } from "@/lib/mcp/tools-loader";
 import { loadSpecialistPool, type SpecialistPool } from "@/lib/agent/roster";
-import { declarations } from "@/lib/agent/tools";
-import { briefCeiling } from "@/lib/policy/tools";
+import { declarations, type ToolCallInfo } from "@/lib/agent/tools";
+import { briefCeiling, CHILD_FORBIDDEN_TOOLS } from "@/lib/policy/tools";
 import { DELEGATION_CAPS } from "@/lib/policy/caps";
 import {
   RunCancelledError,
@@ -170,6 +174,21 @@ const SupervisorGraphState = Annotation.Root({
     reducer: (_prev, next) => next ?? _prev,
     default: () => [],
   }),
+  /**
+   * The approved batch items awaiting the shared tool round (Phase 3B,
+   * ADR §7.4): `approve_actions` fills it from the decided rows, the gate
+   * narrows it to what may run, the executor empties it. Same channel the
+   * agent graph uses — these are the same two nodes.
+   */
+  pendingCalls: Annotation<ToolCallInfo[]>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => [],
+  }),
+  /** The lead's executed tool calls (the same transcript channel). */
+  toolLog: Annotation<string[]>({
+    reducer: (prev, next) => [...prev, ...(next ?? [])],
+    default: () => [],
+  }),
   result: Annotation<string>({
     reducer: (_prev, next) => next ?? _prev,
     default: () => "",
@@ -257,6 +276,16 @@ type SupervisorDeps = {
   threadId: string | null;
   preferredModel?: string;
   usage: UsageSink;
+  /**
+   * The lead's own tool policy (Phase 3B): the ceiling it executes the
+   * approved proposals under and the tools it may never call — the gate
+   * re-checks it before anything runs, so a batch approval never widens
+   * what the lead was granted.
+   */
+  ceiling: string[] | null;
+  forbiddenTools: readonly string[];
+  /** The lead's attached remote MCP tools (executed through the same route). */
+  mcp?: McpToolRuntime | null;
 };
 
 function answerOf(result: unknown): string {
@@ -351,15 +380,22 @@ export async function runApproveActions(
     }
 
     if (batch.summary.decided) {
+      // The approved items become the tool round's pending calls: proposal
+      // order, the exact stored args (so the executed digest is the digest
+      // that was approved), denied/expired/flagged items left out — the
+      // shared gate and executor take it from here.
+      const pendingCalls = approvedCallsOf(batch.rows);
       await nodeEvent("approve_actions", "node_end", {
         batchId: batch.batchId,
         approved: batch.summary.approved,
         denied: batch.summary.denied,
         expired: batch.summary.expired,
+        ...(pendingCalls.length > 0 ? { executing: pendingCalls.length } : {}),
       });
       return {
         approvalBatchId: batch.batchId,
         batchItems: batch.summary.items,
+        pendingCalls,
       };
     }
 
@@ -408,6 +444,27 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     phase: "node_start" | "node_end",
     payload?: Record<string, unknown>,
   ) => appendRunEvent(runId, phase, { node, ...payload });
+
+  /**
+   * The shared `tool_gate → tool_exec` round (Phase 3B, ADR §7.4) — the
+   * *same* nodes the agent graph runs, not a second implementation. The
+   * lead executes the batch's approved items through them: the gate
+   * re-reads the approval rows for the exact arguments and re-checks the
+   * lead's ceiling before anything runs; the executor consumes each approval
+   * after the effect, with the key `K` de-duplicating retries. `gate` mode:
+   * the lead never records proposals (the children did) and never opens a
+   * fresh approval for a decided batch item.
+   */
+  const { toolGateNode, toolExecNode } = makeToolNodes({
+    runId,
+    userId,
+    nodeEvent,
+    ceiling: deps.ceiling,
+    forbiddenTools: deps.forbiddenTools,
+    approvalMode: "gate",
+    mcp: deps.mcp,
+    usage,
+  });
 
   /** Same pause/cancel boundary as the single-agent graph (see graph.ts). */
   const withPause = (
@@ -909,12 +966,23 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     .addNode("fan_out", withPause("fan_out", fanOutNode))
     .addNode("verify", withPause("verify", verifyNode))
     .addNode("approve_actions", withPause("approve_actions", approveActionsNode))
+    .addNode("tool_gate", withPause("tool_gate", toolGateNode))
+    .addNode("tool_exec", withPause("tool_exec", toolExecNode))
     .addNode("merge", withPause("merge", mergeNode))
     .addEdge(START, "delegate")
     .addEdge("delegate", "fan_out")
     .addEdge("fan_out", "verify")
     .addEdge("verify", "approve_actions")
-    .addEdge("approve_actions", "merge")
+    // A decided batch's approved items take the normal tool round; a round
+    // that proposed nothing (or had everything denied) merges directly.
+    .addConditionalEdges("approve_actions", (state: SupervisorStateType) =>
+      state.pendingCalls.length > 0 ? "tool_gate" : "merge",
+    )
+    .addConditionalEdges("tool_gate", (state: SupervisorStateType) =>
+      state.pendingCalls.length > 0 ? "tool_exec" : "merge",
+    )
+    // tool_exec always empties pendingCalls — the round is done, merge next.
+    .addEdge("tool_exec", "merge")
     .addEdge("merge", END);
 }
 
@@ -960,6 +1028,29 @@ async function writeRootOutcome(
 }
 
 // --- Execution --------------------------------------------------------------
+
+/**
+ * The lead's own tool policy (Phase 3B): its delegation ceiling and the
+ * tools it may never call — resolved with the same `runPolicy` the agent
+ * graph uses, so the shared gate enforces one rule everywhere — plus its
+ * attached MCP tools, so an approved MCP proposal executes through the
+ * normal route instead of failing as an unknown tool.
+ */
+async function loadLeadPolicy(
+  runId: string,
+  userId: string,
+): Promise<{ ceiling: string[] | null; forbiddenTools: readonly string[]; mcp: McpToolRuntime | null }> {
+  const policy = await runPolicy(runId);
+  const mcp = await loadMcpToolsForRun(runId, userId).catch((error: unknown) => {
+    console.error("[agent/supervisor] MCP tool load failed (continuing without):", error);
+    return null;
+  });
+  return {
+    ceiling: policy.ceiling,
+    forbiddenTools: policy.isChild ? CHILD_FORBIDDEN_TOOLS : [],
+    mcp,
+  };
+}
 
 /**
  * Executes a supervisor run: delegate → staged specialist children →
@@ -1017,6 +1108,7 @@ async function runSupervisorInternal(
   }
 
   const usage = makeUsageSink();
+  const leadPolicy = await loadLeadPolicy(runId, userId);
   const compiled = buildSupervisorGraph({
     runId,
     userId,
@@ -1026,6 +1118,7 @@ async function runSupervisorInternal(
     threadId,
     preferredModel: input.preferredModel,
     usage,
+    ...leadPolicy,
   }).compile({ checkpointer });
 
   try {
@@ -1153,6 +1246,7 @@ async function resumeSupervisorRunInternal(input: {
   const context = await loadRunContext(runId);
   const pool = await loadSpecialistPool(userId, context?.agent_id ?? null);
 
+  const leadPolicy = await loadLeadPolicy(runId, userId);
   const compiled = buildSupervisorGraph({
     runId,
     userId,
@@ -1162,6 +1256,7 @@ async function resumeSupervisorRunInternal(input: {
     threadId: context?.thread_id ?? null,
     preferredModel,
     usage,
+    ...leadPolicy,
   }).compile({ checkpointer });
 
   try {

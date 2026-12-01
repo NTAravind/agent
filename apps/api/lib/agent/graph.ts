@@ -11,7 +11,14 @@ import { z, type ZodType } from "zod";
 
 import type { ProposedAction } from "@agent/shared";
 
-import { appendPerfRunEvent, appendRunEvent, failRun, updateRun, updateRunStrict } from "@/lib/agent/runs";
+import {
+  appendPerfRunEvent,
+  appendRunEvent,
+  appendRunEvent as globalAppendRunEvent,
+  failRun,
+  updateRun,
+  updateRunStrict,
+} from "@/lib/agent/runs";
 import {
   processDeniedCalls,
   storeProposedActions,
@@ -54,10 +61,12 @@ import {
 import {
   inspectApprovalForCall,
   resolveApprovalForCall,
+  type ApprovalGateStore,
 } from "@/lib/approval-gate";
 import {
   executeApprovedCall,
   runEventToolEffectLedger,
+  type ToolEffectLedger,
 } from "@/lib/approval-exec";
 import { approvalExecutionKey, approvalInputDigest } from "@/lib/approval-digest";
 import { loadMcpToolsForRun, type McpToolRuntime } from "@/lib/mcp/tools-loader";
@@ -343,29 +352,6 @@ function buildGraph(deps: GraphDeps) {
   const forbiddenTools = deps.forbiddenTools ?? [];
   const workTaskId = deps.workTaskId ?? null;
   const tools = declarationTools(mcp, deps.group, forbiddenTools);
-
-  /**
-   * The tool's args schema when the server has one (Phase 3B proposals).
-   *
-   * Built-in and group tools carry zod; MCP tools arrive as a JSON schema
-   * with no server-side validator, so they return null and their args are
-   * accepted as-is (the AI SDK passes those through unvalidated too).
-   */
-  const schemaFor = (toolName: string): ProposalArgSchema | null => {
-    const candidate = (tools[toolName] as { inputSchema?: unknown } | undefined)
-      ?.inputSchema as { safeParse?: unknown } | undefined;
-    return candidate && typeof candidate.safeParse === "function"
-      ? (candidate as ProposalArgSchema)
-      : null;
-  };
-
-  /** The server's rationale for a sensitive call — the model never writes it. */
-  const rationaleFor = (call: { name: string }): string => {
-    const mcpTool = mcp?.tools.get(call.name);
-    return mcpTool
-      ? `MCP tool "${mcpTool.externalToolId}" from ${mcpTool.serverName} requested by the agent`
-      : "Sensitive tool requested by the agent";
-  };
   // The group tools that are attached to this turn. They survive the late
   // round heuristic and any skill narrowing — a member turn must always be
   // able to hand off, consult or post progress.
@@ -569,328 +555,6 @@ function buildGraph(deps: GraphDeps) {
     }
   };
 
-  /**
-   * The gate: non-sensitive calls pass; sensitive calls need an approval.
-   *
-   * The approval is bound to the exact arguments of the call — the lookup key
-   * is `(run, tool, args_digest)`, so a decision for one call never
-   * authorizes another. Resume-safe: the first pass creates the row and calls
-   * interrupt(), which parks the run; the resume pass finds the same row
-   * (newest first) and branches on its recorded status. The DB row is the
-   * source of truth, never the interrupt's resume value.
-   *
-   * One decision authorizes one execution: the gate never consumes the
-   * approval — the exec node does, after the tool ran.
-   */
-  const toolGateNode = async (state: AgentStateType): Promise<Partial<AgentStateType>> => {
-    await nodeEvent("tool_gate", "node_start");
-
-    const pending = [...state.pendingCalls];
-    const toolLog: string[] = [];
-    const approved: ToolCallInfo[] = [];
-    /** Proposals recorded in this round (Phase 3B). */
-    const proposed: ProposedAction[] = [];
-    /** Approval ids already granted in this round — one decision, one call. */
-    const granted = new Set<string>();
-
-    // The server's tool rules come first: a tool the parent never granted, or
-    // one this run may never call, is refused before the approval logic — the
-    // gate is never bypassed.
-    const { permitted, refused } = partitionByPolicy(pending, {
-      ceiling,
-      forbidden: forbiddenTools,
-    });
-    for (const { call, reason } of refused) {
-      if (reason === "forbidden") {
-        toolLog.push(
-          `→ ${call.name} is not available to this run: refused. Do not retry it; finish the work you were given.`,
-        );
-        await appendRunEvent(runId, "error", {
-          tool: call.name,
-          message: "refused — not available to this run",
-        });
-        continue;
-      }
-      toolLog.push(
-        `→ ${call.name} is outside this run's delegation ceiling: refused. Do not retry it; work with the tools you were given.`,
-      );
-      await appendRunEvent(runId, "error", {
-        tool: call.name,
-        message: "refused — outside the delegation ceiling",
-      });
-    }
-
-    // Check if a call needs approval (built-in sensitive + conditional + MCP)
-    const needsApproval = async (call: ToolCallInfo): Promise<boolean> =>
-      (await requiresApproval(userId, call.name, call.args as Record<string, unknown>)) ||
-      (mcp?.requiresApproval(call.name) ?? false);
-
-    if (approvalMode === "deny") {
-      // A delegated child never parks and never executes a sensitive call
-      // itself (ADR §7 amended, Phase 3B): the call is recorded as a
-      // proposal and the child keeps working. The lead raises one batch
-      // approval for the round and executes what the human approves —
-      // through this same gate, on the lead's own run.
-      const processed = await processDeniedCalls({
-        calls: permitted,
-        needsApproval,
-        schemaFor,
-        rationaleFor,
-        childTaskId: workTaskId,
-        childRunId: runId,
-        ceiling,
-      });
-      approved.push(...processed.approved);
-      proposed.push(...processed.proposals);
-      toolLog.push(...processed.logLines);
-      for (const event of processed.events) {
-        await appendRunEvent(runId, event.type, event.payload);
-      }
-    } else {
-      // Process each call; park on the FIRST one that needs a decision.
-      let parked = false;
-      for (const call of permitted) {
-        const needs = await needsApproval(call);
-        if (!needs) {
-          approved.push(call);
-          continue;
-        }
-
-        if (parked) {
-          // An earlier call in this round is already waiting for a decision.
-          // This call may only run if it has an approval of its own.
-          const inspected = await inspectApprovalForCall(
-            { runId, toolName: call.name, args: call.args },
-            supabaseApprovalGateStore,
-          );
-          if (
-            inspected.state === "allow" &&
-            inspected.approval &&
-            !granted.has(inspected.approval.id)
-          ) {
-            granted.add(inspected.approval.id);
-            approved.push({ ...call, approvalId: inspected.approval.id });
-            continue;
-          }
-          toolLog.push(
-            `→ ${call.name} was deferred: it needs its own approval, and this round is already waiting for one. Do not retry it in this round.`,
-          );
-          await appendRunEvent(runId, "error", {
-            tool: call.name,
-            message: "deferred — needs its own approval",
-          });
-          continue;
-        }
-
-        const mcpTool = mcp?.tools.get(call.name);
-        const outcome = await resolveApprovalForCall(
-          {
-            userId,
-            runId,
-            toolName: call.name,
-            args: call.args,
-            reason: mcpTool
-              ? `MCP tool "${mcpTool.externalToolId}" from ${mcpTool.serverName} requested by the agent`
-              : "Sensitive tool requested by the agent",
-          },
-          supabaseApprovalGateStore,
-        );
-
-        if (outcome.kind === "allow") {
-          const approvalId = outcome.approval?.id ?? null;
-          if (approvalId && granted.has(approvalId)) {
-            // One approval authorizes one execution, never two calls.
-            toolLog.push(
-              `→ ${call.name} was deferred: one approval authorizes one execution.`,
-            );
-            await appendRunEvent(runId, "error", {
-              tool: call.name,
-              message: "deferred — one approval authorizes one execution",
-            });
-            continue;
-          }
-          if (approvalId) granted.add(approvalId);
-          approved.push(approvalId ? { ...call, approvalId } : call);
-          parked = true;
-          continue;
-        }
-
-        if (outcome.kind === "deny") {
-          // denied / expired → the model must re-plan without it.
-          toolLog.push(
-            `→ ${call.name} was ${outcome.status === "expired" ? "EXPIRED (treated as denied)" : "DENIED by the user"}: do not retry it; achieve the goal another way or summarize what you know.`,
-          );
-          await appendRunEvent(runId, "error", {
-            tool: call.name,
-            message: `approval ${outcome.status}`,
-          });
-          parked = true;
-          continue;
-        }
-
-        // The call needs a decision: open (or re-use) the approval row and
-        // park the run. The row is the source of truth for what happens next.
-        if (outcome.created) {
-          await appendRunEvent(runId, "tool_call", {
-            tool: call.name,
-            args: truncate(call.args, 400),
-            approvalId: outcome.approval.id,
-          });
-        }
-        await updateRun(runId, { status: "awaiting_approval" });
-
-        // Parks the run; resume continues after this call returns.
-        void interrupt({ approvalId: outcome.approval.id, tool: call.name });
-
-        // Reached only when the interrupt returned (a resume): the decision
-        // is still open, so the call must not run.
-        toolLog.push(
-          `→ ${call.name} is still waiting for a decision and was not executed.`,
-        );
-        await appendRunEvent(runId, "error", {
-          tool: call.name,
-          message: "approval still pending",
-        });
-        parked = true;
-      }
-    }
-
-    await nodeEvent("tool_gate", "node_end", {
-      approved: approved.length,
-      denied: toolLog.length,
-      ...(proposed.length > 0 ? { proposed: proposed.length } : {}),
-    });
-
-    return {
-      pendingCalls: approved,
-      toolLog,
-      ...(proposed.length > 0 ? { proposedActions: proposed } : {}),
-    };
-  };
-
-  /**
-   * Executes approved calls; results land in the tool log for the next round.
-   *
-   * The approval is consumed HERE, after the tool ran — not in the gate. A
-   * retry that re-enters at this node (a crash between the side effect and
-   * the consume write) re-runs the call, so creation-shaped tools
-   * de-duplicate on the execution key `K` and the consume is a conditional
-   * update: the approval ends consumed exactly once.
-   */
-  const toolExecNode = async (state: AgentStateType): Promise<Partial<AgentStateType>> => {
-    await nodeEvent("tool_exec", "node_start", { count: state.pendingCalls.length });
-
-    const toolLog: string[] = [];
-    let toolAllow: string[] | null = state.toolAllow;
-    let narrowed = false;
-    let groupHandoff: GroupHandoff | null = null;
-    const newlyLoaded: Array<{ slug: string; body: string }> = [];
-    const ledger = runEventToolEffectLedger(runId);
-
-    for (const [callIndex, call] of state.pendingCalls.entries()) {
-      try {
-        // MCP namespaced tools route through the runtime; built-ins stay here.
-        const outcome = await executeApprovedCall({
-          // The execution idempotency key K: derived at runtime, never stored.
-          key: isCreationShaped(call.name)
-            ? approvalExecutionKey(runId, call.name, approvalInputDigest(call.args))
-            : null,
-          tool: call.name,
-          approvalId: call.approvalId ?? null,
-          effect: () =>
-            isGroupTool(call.name)
-              ? executeGroupTool(call, {
-                  ...(deps.group as GroupToolContext),
-                  runId,
-                  userId,
-                })
-              : mcp?.handles(call.name)
-                ? mcp.execute(call.name, (call.args ?? {}) as Record<string, unknown>)
-                : executeToolCall(call, { userId, runId }),
-          ledger,
-          consume: consumeApproval,
-        });
-        const output = outcome.output;
-        if (isGroupTool(call.name)) {
-          const groupOutput = output as
-            | { handoff?: GroupHandoff; tokensUsed?: number }
-            | null;
-          const handoff = groupOutput?.handoff;
-          if (handoff) groupHandoff = handoff;
-          if (Number.isFinite(groupOutput?.tokensUsed)) {
-            // Consult tokens belong to the member turn and therefore count
-            // against the parent group's cumulative token budget.
-            usage.add(Number(groupOutput?.tokensUsed ?? 0), 0);
-          }
-        }
-        await appendRunEvent(runId, "tool_result", {
-          tool: call.name,
-          ...(mcp?.handles(call.name)
-            ? {
-                provider: "mcp",
-                server: mcp.tools.get(call.name)?.serverSlug ?? null,
-              }
-            : {}),
-          // A de-duplicated call did not run again — its recorded effect was
-          // replayed (a retry after a crash).
-          ...(outcome.deduplicated ? { deduplicated: true } : {}),
-          result: truncate(output, 600),
-        });
-        const cap = TOOL_LOG_CAPS[call.name] ?? 500;
-        toolLog.push(`→ ${call.name}(${truncate(call.args, 120)}) = ${truncate(output, cap)}`);
-
-        // Skills that declare `tools` narrow the set offered from the next
-        // round on. Calls in one round stack (intersect), never grant.
-        if (call.name === "load_skill") {
-          const payload = output as
-            | { found?: boolean; slug?: string; body?: string; tools?: unknown }
-            | null;
-          // Keep the body as a *trusted* user instruction for finalize
-          // (findings may echo it, but finalize must not treat it as data).
-          if (payload?.found && typeof payload.slug === "string" && typeof payload.body === "string") {
-            newlyLoaded.push({ slug: payload.slug, body: payload.body });
-          }
-          const declared = payload?.tools;
-          if (Array.isArray(declared)) {
-            toolAllow = narrowToolSet(toolAllow, Object.keys(tools), declared as string[]);
-            narrowed = true;
-          }
-        }
-
-        // A handoff transfers control immediately. If the model emitted more
-        // calls in the same round, do not execute them after control has moved.
-        if (groupHandoff) {
-          const skipped = state.pendingCalls.slice(callIndex + 1);
-          if (skipped.length > 0) {
-            await appendRunEvent(runId, "tool_result", {
-              skippedAfterHandoff: true,
-              tools: skipped.map((pending) => pending.name),
-            });
-          }
-          break;
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        await appendRunEvent(runId, "error", { tool: call.name, message: truncate(message, 300) });
-        toolLog.push(`→ ${call.name}(${truncate(call.args, 120)}) FAILED: ${truncate(message, 200)}`);
-      }
-    }
-
-    await nodeEvent("tool_exec", "node_end", {
-      executed: toolLog.length,
-      // Skill narrowing is part of the timeline so a run shows *when* and *to
-      // what* its tool set was reduced.
-      ...(narrowed ? { toolAllow } : {}),
-    });
-    return {
-      pendingCalls: [],
-      toolLog,
-      ...(groupHandoff ? { groupHandoff } : {}),
-      ...(narrowed ? { toolAllow } : {}),
-      ...(newlyLoaded.length > 0 ? { loadedSkills: newlyLoaded } : {}),
-    };
-  };
-
   const observeNode = async (state: AgentStateType): Promise<Partial<AgentStateType>> => {
     await nodeEvent("observe", "node_start");
 
@@ -1031,6 +695,22 @@ function buildGraph(deps: GraphDeps) {
   const routeAfterToolExec = (state: AgentStateType): "act_llm" | "finalize" =>
     state.groupHandoff ? "finalize" : "act_llm";
 
+  // The shared tool round: the same gate and executor the supervisor runs
+  // (Phase 3B) — one implementation, one security path.
+  const { toolGateNode, toolExecNode } = makeToolNodes({
+    runId,
+    userId,
+    nodeEvent,
+    ceiling,
+    forbiddenTools,
+    approvalMode,
+    workTaskId,
+    mcp,
+    group: deps.group,
+    usage,
+    tools,
+  });
+
   const graph = new StateGraph(AgentState)
     .addNode("plan", withPause("plan", planNode))
     .addNode("act_llm", withPause("act_llm", actLlmNode))
@@ -1053,6 +733,436 @@ function buildGraph(deps: GraphDeps) {
     .addEdge("finalize", END);
 
   return graph;
+}
+
+/**
+ * The state the shared tool round (gate + exec) reads and writes.
+ *
+ * Both graphs carry these channels: `pendingCalls` flows gate → exec and
+ * `toolLog` accumulates the transcript. The rest are written only by paths
+ * the supervisor never takes (a child's proposals, skill narrowing, a group
+ * handoff) — optional here so the same two nodes type-check against both
+ * state schemas.
+ */
+export type ToolRoundState = {
+  pendingCalls: ToolCallInfo[];
+  toolLog: string[];
+  toolAllow?: string[] | null;
+  proposedActions?: ProposedAction[];
+  loadedSkills?: Array<{ slug: string; body: string }>;
+  groupHandoff?: GroupHandoff | null;
+};
+
+/** The collaborators of the shared tool round (injected in tests). */
+export type ToolNodesDeps = {
+  runId: string;
+  userId: string;
+  nodeEvent: (
+    node: string,
+    phase: "node_start" | "node_end",
+    payload?: Record<string, unknown>,
+  ) => Promise<void>;
+  /** Run-event writer (default: the run's own). */
+  appendRunEvent?: typeof appendRunEvent;
+  /** The delegation ceiling this run executes under (default: none). */
+  ceiling?: string[] | null;
+  /** Tools this run may never call (default: none). */
+  forbiddenTools?: readonly string[];
+  /**
+   * "gate" (default): a sensitive call without an approval parks the run.
+   * "deny": a sensitive call is recorded as a proposal and the run keeps
+   * going — the delegated child's path (ADR §7).
+   */
+  approvalMode?: "gate" | "deny";
+  /** The work task proposals are recorded on (deny mode only). */
+  workTaskId?: string | null;
+  mcp?: McpToolRuntime | null;
+  group?: GroupToolContext;
+  usage?: UsageSink;
+  /** The declarations this round may execute (default: built-ins + MCP). */
+  tools?: Record<string, Tool>;
+  /** Where approvals are read (default: Supabase) — injected in tests. */
+  gateStore?: ApprovalGateStore;
+  /** The effect ledger of a run (default: its timeline) — injected in tests. */
+  effectLedger?: (runId: string) => ToolEffectLedger;
+  /** Consumes an approval after the effect (default: the conditional write). */
+  consume?: (approvalId: string) => Promise<boolean>;
+};
+
+/**
+ * The normal `tool_gate → tool_exec` round — one implementation, shared by
+ * the agent graph and the supervisor (Phase 3B, ADR §7.4).
+ *
+ * The gate re-reads the approval rows for the exact arguments (the DB row is
+ * the source of truth) and enforces the ceiling before any approval logic;
+ * the executor runs with the idempotency key `K` and consumes the approval
+ * *after* the effect. The supervisor executes the batch's approved items
+ * through these same nodes — there is no second execution path.
+ */
+export function makeToolNodes(deps: ToolNodesDeps): {
+  toolGateNode: (state: ToolRoundState) => Promise<Partial<ToolRoundState>>;
+  toolExecNode: (state: ToolRoundState) => Promise<Partial<ToolRoundState>>;
+} {
+  const { runId, userId, nodeEvent } = deps;
+  const appendRunEvent = deps.appendRunEvent ?? globalAppendRunEvent;
+  const ceiling = deps.ceiling ?? null;
+  const forbiddenTools = deps.forbiddenTools ?? [];
+  const approvalMode = deps.approvalMode ?? "gate";
+  const workTaskId = deps.workTaskId ?? null;
+  const mcp = deps.mcp ?? null;
+  const group = deps.group;
+  const usage = deps.usage ?? makeUsageSink();
+  const tools = deps.tools ?? declarationTools(mcp, group, forbiddenTools);
+  const gateStore = deps.gateStore ?? supabaseApprovalGateStore;
+  const effectLedger = deps.effectLedger ?? runEventToolEffectLedger;
+  const consume = deps.consume ?? consumeApproval;
+
+  /**
+   * The tool's args schema when the server has one (Phase 3B proposals).
+   *
+   * Built-in and group tools carry zod; MCP tools arrive as a JSON schema
+   * with no server-side validator, so they return null and their args are
+   * accepted as-is (the AI SDK passes those through unvalidated too).
+   */
+  const schemaFor = (toolName: string): ProposalArgSchema | null => {
+    const candidate = (tools[toolName] as { inputSchema?: unknown } | undefined)
+      ?.inputSchema as { safeParse?: unknown } | undefined;
+    return candidate && typeof candidate.safeParse === "function"
+      ? (candidate as ProposalArgSchema)
+      : null;
+  };
+
+  /** The server's rationale for a sensitive call — the model never writes it. */
+  const rationaleFor = (call: { name: string }): string => {
+    const mcpTool = mcp?.tools.get(call.name);
+    return mcpTool
+      ? `MCP tool "${mcpTool.externalToolId}" from ${mcpTool.serverName} requested by the agent`
+      : "Sensitive tool requested by the agent";
+  };
+
+  /**
+   * The gate: non-sensitive calls pass; sensitive calls need an approval.
+   *
+   * The approval is bound to the exact arguments of the call — the lookup key
+   * is `(run, tool, args_digest)`, so a decision for one call never
+   * authorizes another. Resume-safe: the first pass creates the row and calls
+   * interrupt(), which parks the run; the resume pass finds the same row
+   * (newest first) and branches on its recorded status. The DB row is the
+   * source of truth, never the interrupt's resume value.
+   *
+   * One decision authorizes one execution: the gate never consumes the
+   * approval — the exec node does, after the tool ran.
+   */
+  const toolGateNode = async (state: ToolRoundState): Promise<Partial<ToolRoundState>> => {
+    await nodeEvent("tool_gate", "node_start");
+
+    const pending = [...state.pendingCalls];
+    const toolLog: string[] = [];
+    const approved: ToolCallInfo[] = [];
+    /** Proposals recorded in this round (Phase 3B). */
+    const proposed: ProposedAction[] = [];
+    /** Approval ids already granted in this round — one decision, one call. */
+    const granted = new Set<string>();
+
+    // The server's tool rules come first: a tool the parent never granted, or
+    // one this run may never call, is refused before the approval logic — the
+    // gate is never bypassed.
+    const { permitted, refused } = partitionByPolicy(pending, {
+      ceiling,
+      forbidden: forbiddenTools,
+    });
+    for (const { call, reason } of refused) {
+      if (reason === "forbidden") {
+        toolLog.push(
+          `→ ${call.name} is not available to this run: refused. Do not retry it; finish the work you were given.`,
+        );
+        await appendRunEvent(runId, "error", {
+          tool: call.name,
+          message: "refused — not available to this run",
+        });
+        continue;
+      }
+      toolLog.push(
+        `→ ${call.name} is outside this run's delegation ceiling: refused. Do not retry it; work with the tools you were given.`,
+      );
+      await appendRunEvent(runId, "error", {
+        tool: call.name,
+        message: "refused — outside the delegation ceiling",
+      });
+    }
+
+    // Check if a call needs approval (built-in sensitive + conditional + MCP)
+    const needsApproval = async (call: ToolCallInfo): Promise<boolean> =>
+      (await requiresApproval(userId, call.name, call.args as Record<string, unknown>)) ||
+      (mcp?.requiresApproval(call.name) ?? false);
+
+    if (approvalMode === "deny") {
+      // A delegated child never parks and never executes a sensitive call
+      // itself (ADR §7 amended, Phase 3B): the call is recorded as a
+      // proposal and the child keeps working. The lead raises one batch
+      // approval for the round and executes what the human approves —
+      // through this same gate, on the lead's own run.
+      const processed = await processDeniedCalls({
+        calls: permitted,
+        needsApproval,
+        schemaFor,
+        rationaleFor,
+        childTaskId: workTaskId,
+        childRunId: runId,
+        ceiling,
+      });
+      approved.push(...processed.approved);
+      proposed.push(...processed.proposals);
+      toolLog.push(...processed.logLines);
+      for (const event of processed.events) {
+        await appendRunEvent(runId, event.type, event.payload);
+      }
+    } else {
+      // Process each call; park on the FIRST one that needs a decision.
+      let parked = false;
+      for (const call of permitted) {
+        const needs = await needsApproval(call);
+        if (!needs) {
+          approved.push(call);
+          continue;
+        }
+
+        if (parked) {
+          // An earlier call in this round is already waiting for a decision.
+          // This call may only run if it has an approval of its own.
+          const inspected = await inspectApprovalForCall(
+            { runId, toolName: call.name, args: call.args },
+            gateStore,
+          );
+          if (
+            inspected.state === "allow" &&
+            inspected.approval &&
+            !granted.has(inspected.approval.id)
+          ) {
+            granted.add(inspected.approval.id);
+            approved.push({ ...call, approvalId: inspected.approval.id });
+            continue;
+          }
+          toolLog.push(
+            `→ ${call.name} was deferred: it needs its own approval, and this round is already waiting for one. Do not retry it in this round.`,
+          );
+          await appendRunEvent(runId, "error", {
+            tool: call.name,
+            message: "deferred — needs its own approval",
+          });
+          continue;
+        }
+
+        const mcpTool = mcp?.tools.get(call.name);
+        const outcome = await resolveApprovalForCall(
+          {
+            userId,
+            runId,
+            toolName: call.name,
+            args: call.args,
+            reason: mcpTool
+              ? `MCP tool "${mcpTool.externalToolId}" from ${mcpTool.serverName} requested by the agent`
+              : "Sensitive tool requested by the agent",
+          },
+          gateStore,
+        );
+
+        if (outcome.kind === "allow") {
+          const approvalId = outcome.approval?.id ?? null;
+          if (approvalId && granted.has(approvalId)) {
+            // One approval authorizes one execution, never two calls.
+            toolLog.push(
+              `→ ${call.name} was deferred: one approval authorizes one execution.`,
+            );
+            await appendRunEvent(runId, "error", {
+              tool: call.name,
+              message: "deferred — one approval authorizes one execution",
+            });
+            continue;
+          }
+          if (approvalId) granted.add(approvalId);
+          approved.push(approvalId ? { ...call, approvalId } : call);
+          parked = true;
+          continue;
+        }
+
+        if (outcome.kind === "deny") {
+          // denied / expired → the model must re-plan without it.
+          toolLog.push(
+            `→ ${call.name} was ${outcome.status === "expired" ? "EXPIRED (treated as denied)" : "DENIED by the user"}: do not retry it; achieve the goal another way or summarize what you know.`,
+          );
+          await appendRunEvent(runId, "error", {
+            tool: call.name,
+            message: `approval ${outcome.status}`,
+          });
+          parked = true;
+          continue;
+        }
+
+        // The call needs a decision: open (or re-use) the approval row and
+        // park the run. The row is the source of truth for what happens next.
+        if (outcome.created) {
+          await appendRunEvent(runId, "tool_call", {
+            tool: call.name,
+            args: truncate(call.args, 400),
+            approvalId: outcome.approval.id,
+          });
+        }
+        await updateRun(runId, { status: "awaiting_approval" });
+
+        // Parks the run; resume continues after this call returns.
+        void interrupt({ approvalId: outcome.approval.id, tool: call.name });
+
+        // Reached only when the interrupt returned (a resume): the decision
+        // is still open, so the call must not run.
+        toolLog.push(
+          `→ ${call.name} is still waiting for a decision and was not executed.`,
+        );
+        await appendRunEvent(runId, "error", {
+          tool: call.name,
+          message: "approval still pending",
+        });
+        parked = true;
+      }
+    }
+
+    await nodeEvent("tool_gate", "node_end", {
+      approved: approved.length,
+      denied: toolLog.length,
+      ...(proposed.length > 0 ? { proposed: proposed.length } : {}),
+    });
+
+    return {
+      pendingCalls: approved,
+      toolLog,
+      ...(proposed.length > 0 ? { proposedActions: proposed } : {}),
+    };
+  };
+
+  /**
+   * Executes approved calls; results land in the tool log for the next round.
+   *
+   * The approval is consumed HERE, after the tool ran — not in the gate. A
+   * retry that re-enters at this node (a crash between the side effect and
+   * the consume write) re-runs the call, so creation-shaped tools
+   * de-duplicate on the execution key `K` and the consume is a conditional
+   * update: the approval ends consumed exactly once.
+   */
+  const toolExecNode = async (state: ToolRoundState): Promise<Partial<ToolRoundState>> => {
+    await nodeEvent("tool_exec", "node_start", { count: state.pendingCalls.length });
+
+    const toolLog: string[] = [];
+    let toolAllow: string[] | null = state.toolAllow ?? null;
+    let narrowed = false;
+    let groupHandoff: GroupHandoff | null = null;
+    const newlyLoaded: Array<{ slug: string; body: string }> = [];
+    const ledger = effectLedger(runId);
+
+    for (const [callIndex, call] of state.pendingCalls.entries()) {
+      try {
+        // MCP namespaced tools route through the runtime; built-ins stay here.
+        const outcome = await executeApprovedCall({
+          // The execution idempotency key K: derived at runtime, never stored.
+          key: isCreationShaped(call.name)
+            ? approvalExecutionKey(runId, call.name, approvalInputDigest(call.args))
+            : null,
+          tool: call.name,
+          approvalId: call.approvalId ?? null,
+          effect: () =>
+            isGroupTool(call.name)
+              ? executeGroupTool(call, {
+                  ...(group as GroupToolContext),
+                  runId,
+                  userId,
+                })
+              : mcp?.handles(call.name)
+                ? mcp.execute(call.name, (call.args ?? {}) as Record<string, unknown>)
+                : executeToolCall(call, { userId, runId }),
+          ledger,
+          consume,
+        });
+        const output = outcome.output;
+        if (isGroupTool(call.name)) {
+          const groupOutput = output as
+            | { handoff?: GroupHandoff; tokensUsed?: number }
+            | null;
+          const handoff = groupOutput?.handoff;
+          if (handoff) groupHandoff = handoff;
+          if (Number.isFinite(groupOutput?.tokensUsed)) {
+            // Consult tokens belong to the member turn and therefore count
+            // against the parent group's cumulative token budget.
+            usage.add(Number(groupOutput?.tokensUsed ?? 0), 0);
+          }
+        }
+        await appendRunEvent(runId, "tool_result", {
+          tool: call.name,
+          ...(mcp?.handles(call.name)
+            ? {
+                provider: "mcp",
+                server: mcp.tools.get(call.name)?.serverSlug ?? null,
+              }
+            : {}),
+          // A de-duplicated call did not run again — its recorded effect was
+          // replayed (a retry after a crash).
+          ...(outcome.deduplicated ? { deduplicated: true } : {}),
+          result: truncate(output, 600),
+        });
+        const cap = TOOL_LOG_CAPS[call.name] ?? 500;
+        toolLog.push(`→ ${call.name}(${truncate(call.args, 120)}) = ${truncate(output, cap)}`);
+
+        // Skills that declare `tools` narrow the set offered from the next
+        // round on. Calls in one round stack (intersect), never grant.
+        if (call.name === "load_skill") {
+          const payload = output as
+            | { found?: boolean; slug?: string; body?: string; tools?: unknown }
+            | null;
+          // Keep the body as a *trusted* user instruction for finalize
+          // (findings may echo it, but finalize must not treat it as data).
+          if (payload?.found && typeof payload.slug === "string" && typeof payload.body === "string") {
+            newlyLoaded.push({ slug: payload.slug, body: payload.body });
+          }
+          const declared = payload?.tools;
+          if (Array.isArray(declared)) {
+            toolAllow = narrowToolSet(toolAllow, Object.keys(tools), declared as string[]);
+            narrowed = true;
+          }
+        }
+
+        // A handoff transfers control immediately. If the model emitted more
+        // calls in the same round, do not execute them after control has moved.
+        if (groupHandoff) {
+          const skipped = state.pendingCalls.slice(callIndex + 1);
+          if (skipped.length > 0) {
+            await appendRunEvent(runId, "tool_result", {
+              skippedAfterHandoff: true,
+              tools: skipped.map((pending) => pending.name),
+            });
+          }
+          break;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await appendRunEvent(runId, "error", { tool: call.name, message: truncate(message, 300) });
+        toolLog.push(`→ ${call.name}(${truncate(call.args, 120)}) FAILED: ${truncate(message, 200)}`);
+      }
+    }
+
+    await nodeEvent("tool_exec", "node_end", {
+      executed: toolLog.length,
+      // Skill narrowing is part of the timeline so a run shows *when* and *to
+      // what* its tool set was reduced.
+      ...(narrowed ? { toolAllow } : {}),
+    });
+    return {
+      pendingCalls: [],
+      toolLog,
+      ...(groupHandoff ? { groupHandoff } : {}),
+      ...(narrowed ? { toolAllow } : {}),
+      ...(newlyLoaded.length > 0 ? { loadedSkills: newlyLoaded } : {}),
+    };
+  };
+
+  return { toolGateNode, toolExecNode };
 }
 
 /** Shared tail: writes the run row from the graph's final state. */
@@ -1240,7 +1350,7 @@ async function runTimeZone(runId: string): Promise<string> {
  * A **child** (a delegated child or a group member turn) may never start
  * background work: that would grow a tree outside the bounded delegation.
  */
-async function runPolicy(runId: string): Promise<{
+export async function runPolicy(runId: string): Promise<{
   ceiling: string[] | null;
   isChild: boolean;
   workTaskId: string | null;

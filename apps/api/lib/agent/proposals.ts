@@ -318,7 +318,10 @@ export const supabaseProposalStore: ProposalStore = {
       .from("work_tasks")
       .select("result")
       .eq("root_task_id", scopeTaskId)
-      .neq("id", excludeTaskId);
+      .neq("id", excludeTaskId)
+      // Delegation order, so "proposal order" is the order the round raised
+      // them in — the card and the execution read them the same way.
+      .order("created_at", { ascending: true });
     if (error) throw new Error(`Could not read the root's proposals: ${error.message}`);
     const proposals: ProposedAction[] = [];
     for (const row of (data ?? []) as Array<{ result: unknown }>) {

@@ -4,6 +4,7 @@ import type { ProposedAction } from "@agent/shared";
 
 import { APPROVAL_TTL_MS } from "@/lib/approvals";
 import { acceptProposals, supabaseProposalStore } from "@/lib/agent/proposals";
+import type { ToolCallInfo } from "@/lib/agent/tools";
 import { supabaseAdmin } from "@/lib/supabase/server";
 
 /**
@@ -66,7 +67,7 @@ export type BatchRowSource = {
 /** The fields a decision summary reads — a fresh insert row qualifies too. */
 export type BatchRowView = Pick<
   BatchApprovalRow,
-  "tool_name" | "args" | "args_digest" | "status" | "expires_at" | "flagged"
+  "id" | "tool_name" | "args" | "args_digest" | "status" | "expires_at" | "flagged"
 >;
 
 /** A batch item's effective status: TTL expiry counts as a denial. */
@@ -139,8 +140,37 @@ export function summarizeBatch(
   };
 }
 
+/**
+ * The approved batch items as the tool round's pending calls (Phase 3B,
+ * ADR §7.4): **proposal order**, the **exact stored args** — so the digest
+ * the gate resolves is the digest the human approved — and the approval id
+ * the exec node consumes after the effect.
+ *
+ * Denied, expired and flagged items are never executed, and one call is
+ * emitted per `args_digest` (one approval authorizes one execution).
+ */
+export function approvedCallsOf(rows: readonly BatchRowView[]): ToolCallInfo[] {
+  const seen = new Set<string>();
+  const calls: ToolCallInfo[] = [];
+  for (const row of rows) {
+    if (row.status !== "approved" || row.flagged) continue;
+    const digest = row.args_digest ?? row.id;
+    if (seen.has(digest)) continue;
+    seen.add(digest);
+    calls.push({
+      id: row.id,
+      name: row.tool_name ?? "",
+      args: (row.args ?? {}) as Record<string, unknown>,
+      approvalId: row.id,
+    });
+  }
+  return calls;
+}
+
 /** The insert shape of one batch row. */
 export type BatchRowInsert = {
+  /** Stamped by the server so a decision and an execution share one id. */
+  id: string;
   user_id: string;
   run_id: string;
   tool_name: string;
@@ -150,6 +180,12 @@ export type BatchRowInsert = {
   status: "pending";
   batch_id: string;
   expires_at: string;
+  /**
+   * Stamped in proposal order: one insert statement shares the database's
+   * `now()`, so without an explicit value the card and the execution would
+   * read the rows back in an arbitrary order.
+   */
+  created_at: string;
   flagged: boolean;
 };
 
@@ -175,7 +211,8 @@ export function buildBatchRows(input: {
   const now = input.now ?? new Date();
   const expiresAt = new Date(now.getTime() + (input.ttlMs ?? APPROVAL_TTL_MS)).toISOString();
   const flagged = input.flaggedDigests ? new Set(input.flaggedDigests) : null;
-  return input.proposals.map((proposal) => ({
+  return input.proposals.map((proposal, index) => ({
+    id: randomUUID(),
     user_id: input.userId,
     run_id: input.runId,
     tool_name: proposal.tool,
@@ -185,6 +222,7 @@ export function buildBatchRows(input: {
     status: "pending" as const,
     batch_id: input.batchId,
     expires_at: expiresAt,
+    created_at: new Date(now.getTime() + index).toISOString(),
     flagged: flagged?.has(proposal.args_digest) ?? false,
   }));
 }
@@ -341,6 +379,7 @@ export function buildBatchView(input: {
 
   const summary = summarizeBatch(
     input.rows.map((row) => ({
+      id: row.id,
       tool_name: row.tool_name,
       args: row.args,
       args_digest: row.args_digest ?? null,
