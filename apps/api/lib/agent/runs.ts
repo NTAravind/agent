@@ -483,6 +483,19 @@ export async function cancelRun(
     runId,
     ...((children ?? []) as Array<{ id: string }>).map((row) => row.id),
   ];
+
+  // A cancelled run's batch approval (Phase 3B) expires with it: every
+  // still-pending item of the run tree becomes `expired` — a denial — so the
+  // inbox card can never decide actions for a run that no longer exists.
+  const { error: expireError } = await client
+    .from("approvals")
+    .update({ status: "expired", decided_at: new Date().toISOString() })
+    .in("run_id", cancelledRunIds)
+    .eq("status", "pending");
+  if (expireError) {
+    console.warn("[agent/runs] could not expire the run's approvals:", expireError.message);
+  }
+
   for (const id of cancelledRunIds) {
     try {
       await sync({ runId: id, phase: "cancel", userId });

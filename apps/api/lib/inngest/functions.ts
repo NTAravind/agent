@@ -1,7 +1,6 @@
 import { step } from "inngest";
 
-import { resumeAgentRun } from "@/lib/agent/graph";
-import { executeRun, resumeExecution } from "@/lib/agent/execute";
+import { resumeAfterApproval, executeRun, resumeExecution } from "@/lib/agent/execute";
 import { persistRunTranscript } from "@/lib/agent/run-persistence";
 import { postTaskCompleteCard } from "@/lib/agent/task-complete";
 import { notifyFailedRun, notifyRunOutcome } from "@/lib/agent/notifications";
@@ -195,7 +194,7 @@ export const approvalResumeFunction = inngest.createFunction(
     const { runId, userId } = event.data;
 
     const result = await step.run("resume-agent-graph", () =>
-      tracedStep("resume-agent-graph", runId, () => resumeAgentRun({ runId, userId })),
+      tracedStep("resume-agent-graph", runId, () => resumeAfterApproval({ runId, userId })),
     );
 
     // Same contract as the initial run: the answer lives on the run row and

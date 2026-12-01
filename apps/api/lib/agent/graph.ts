@@ -1143,13 +1143,16 @@ export async function persistedTokensUsed(runId: string): Promise<number> {
  * reject the invoke — it resolves and the pending interrupts come back on
  * the result (a throwing GraphInterrupt can still happen in edge cases, so
  * runAgent also keeps the catch-based check).
+ *
+ * Exported for the supervisor graph (Phase 3B): its `approve_actions` node
+ * parks the lead run on the round's batch approval the same way.
  */
-function hasInterrupts(finalState: unknown): boolean {
+export function hasInterrupts(finalState: unknown): boolean {
   const interrupts = (finalState as { __interrupt__?: unknown })?.__interrupt__;
   return Array.isArray(interrupts) ? interrupts.length > 0 : Boolean(interrupts);
 }
 
-function isGraphInterrupt(error: unknown): boolean {
+export function isGraphInterrupt(error: unknown): boolean {
   if (error instanceof GraphInterrupt) return true;
   const name = (error as { name?: string })?.name ?? "";
   const type = (error as { type?: string })?.type ?? "";

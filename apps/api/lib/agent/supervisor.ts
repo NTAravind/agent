@@ -1,17 +1,25 @@
-import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
+import { Annotation, Command, END, START, StateGraph, interrupt } from "@langchain/langgraph";
 import { z } from "zod";
 
 import {
   FAST_MODELS,
   FINAL_MODELS,
   generateObjectWithFallback,
+  hasInterrupts,
   invokeGraph,
+  isGraphInterrupt,
   makeUsageSink,
+  persistedTokensUsed,
   runAgent,
   truncate,
   type RunAgentInput,
   type UsageSink,
 } from "@/lib/agent/graph";
+import {
+  raiseApprovalBatch,
+  type ApprovalBatchStore,
+  type BatchItem,
+} from "@/lib/agent/approval-batch";
 import { ProposedBriefSchema, type ProposedBrief } from "@/lib/agent/brief";
 import { buildDelegationPlan, type DelegationPlan } from "@/lib/agent/delegation";
 import {
@@ -28,6 +36,7 @@ import {
   parseVerification,
   type RootOutcome,
 } from "@/lib/agent/delegation-outcome";
+import { primeMobileModel } from "@/lib/models/catalog";
 import { loadSpecialistPool, type SpecialistPool } from "@/lib/agent/roster";
 import { declarations } from "@/lib/agent/tools";
 import { briefCeiling } from "@/lib/policy/tools";
@@ -144,6 +153,22 @@ const SupervisorGraphState = Annotation.Root({
     reducer: (_prev, next) => next ?? _prev,
     default: () => null,
   }),
+  /**
+   * The batch approval the lead raised for the round's proposals
+   * (Phase 3B, ADR §7): one row per proposal, one park for all of them.
+   */
+  approvalBatchId: Annotation<string | null>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => null,
+  }),
+  /**
+   * The batch's decided items — what merge reports and what the lead
+   * executes (approved only, in proposal order).
+   */
+  batchItems: Annotation<BatchItem[]>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => [],
+  }),
   result: Annotation<string>({
     reducer: (_prev, next) => next ?? _prev,
     default: () => "",
@@ -248,6 +273,109 @@ async function childRuns(
     .eq("work_task_id", taskId)
     .order("created_at", { ascending: true });
   return (data ?? []) as Array<{ id: string; status: string; result: unknown }>;
+}
+
+// --- Batch approval (Phase 3B, ADR §7) -------------------------------------
+
+/** The side effects the approve-actions step needs (injected in tests). */
+export type ApproveActionsDeps = {
+  runId: string;
+  userId: string;
+  nodeEvent: (
+    node: string,
+    phase: "node_start" | "node_end",
+    payload?: Record<string, unknown>,
+  ) => Promise<void>;
+  appendRunEvent: (
+    runId: string,
+    type: "message" | "error",
+    payload?: Record<string, unknown>,
+  ) => Promise<void>;
+  /** Parks the run on the batch (default: the run writer). */
+  parkRun?: (runId: string) => Promise<void>;
+  /** Reads/creates the run's batch (default: Supabase). */
+  store?: ApprovalBatchStore;
+  /** Graph interrupt (default: LangGraph's — it throws on the parking pass). */
+  interrupt?: (value: unknown) => unknown;
+};
+
+/**
+ * Raises the round's batch approval and parks until it is decided
+ * (Phase 3B, ADR §7): one row per proposal, all sharing one `batch_id`,
+ * a single interrupt for the whole batch — never one park per item.
+ *
+ * The rows are the source of truth: every pass re-reads them, so a resume
+ * proceeds only when the batch is fully decided (an item past its TTL
+ * counts as expired/denied), and a resume that arrives with items still
+ * open parks again instead of merging an undecided batch.
+ *
+ * Returns the state the merge node reads: the batch id and its decided
+ * items — or `{}` when the round proposed nothing.
+ */
+export async function runApproveActions(
+  state: { rootTaskId: string | null },
+  deps: ApproveActionsDeps,
+): Promise<Partial<SupervisorStateType>> {
+  const { runId, userId, nodeEvent, appendRunEvent } = deps;
+  const parkRun =
+    deps.parkRun ?? ((id: string) => updateRun(id, { status: "awaiting_approval" }));
+  const interruptFn = deps.interrupt ?? ((value: unknown) => interrupt(value));
+
+  await nodeEvent("approve_actions", "node_start");
+  if (!state.rootTaskId) {
+    await nodeEvent("approve_actions", "node_end", { skipped: "no root task" });
+    return {};
+  }
+
+  for (;;) {
+    const batch = await raiseApprovalBatch({
+      runId,
+      userId,
+      rootTaskId: state.rootTaskId,
+      ...(deps.store ? { store: deps.store } : {}),
+    });
+    if (!batch.batchId) {
+      // Nothing was proposed — nothing to decide, nothing to park on.
+      await nodeEvent("approve_actions", "node_end", { skipped: "no proposals" });
+      return {};
+    }
+
+    if (batch.summary.decided) {
+      await nodeEvent("approve_actions", "node_end", {
+        batchId: batch.batchId,
+        approved: batch.summary.approved,
+        denied: batch.summary.denied,
+        expired: batch.summary.expired,
+      });
+      return {
+        approvalBatchId: batch.batchId,
+        batchItems: batch.summary.items,
+      };
+    }
+
+    // Undecided: park the run on the batch. Pass 1 throws here (the run
+    // parks); a later pass has a resume value, returns, and re-reads the
+    // rows at the top of this loop.
+    await parkRun(runId);
+    if (batch.created) {
+      await appendRunEvent(runId, "message", {
+        node: "approve_actions",
+        batchId: batch.batchId,
+        items: batch.rows.length,
+        message: "batch approval raised",
+      });
+    }
+    interruptFn({ batchId: batch.batchId });
+
+    // Reached only when a resume value arrived while items are still open
+    // (a partial decision): park again rather than merge an undecided
+    // batch. Each resume supplies one value, so this loop terminates.
+    await appendRunEvent(runId, "error", {
+      node: "approve_actions",
+      batchId: batch.batchId,
+      message: "batch still undecided after resume",
+    });
+  }
 }
 
 function buildSupervisorGraph(deps: SupervisorDeps) {
@@ -665,6 +793,15 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     };
   };
 
+  /**
+   * Raises the round's batch approval and parks until it is decided —
+   * see `runApproveActions` (Phase 3B, ADR §7).
+   */
+  const approveActionsNode = async (
+    state: SupervisorStateType,
+  ): Promise<Partial<SupervisorStateType>> =>
+    runApproveActions(state, { runId, userId, nodeEvent, appendRunEvent });
+
   /** Merges the specialist results, applying the cross-check corrections. */
   const mergeNode = async (
     state: SupervisorStateType,
@@ -749,11 +886,13 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     .addNode("delegate", withPause("delegate", delegateNode))
     .addNode("fan_out", withPause("fan_out", fanOutNode))
     .addNode("verify", withPause("verify", verifyNode))
+    .addNode("approve_actions", withPause("approve_actions", approveActionsNode))
     .addNode("merge", withPause("merge", mergeNode))
     .addEdge(START, "delegate")
     .addEdge("delegate", "fan_out")
     .addEdge("fan_out", "verify")
-    .addEdge("verify", "merge")
+    .addEdge("verify", "approve_actions")
+    .addEdge("approve_actions", "merge")
     .addEdge("merge", END);
 }
 
@@ -875,31 +1014,19 @@ async function runSupervisorInternal(
       { configurable: { thread_id: `agent-run-${runId}` }, recursionLimit: 60 },
     )) as SupervisorStateType;
 
-    if (finalState.result) {
-      // The answer is stored on the run row first; the visible transcript row
-      // is written by the caller's retryable `persist-run-transcript` step.
-      // The write is strict — without the answer on the run row the
-      // transcript step would have nothing to publish.
-      await updateRunStrict(runId, {
-        status: "succeeded",
-        result: { answer: finalState.result },
-        model: finalState.finalModel,
-        tokens_used: usage.total(),
-        finished_at: new Date().toISOString(),
+    if (hasInterrupts(finalState)) {
+      // Parked on the round's batch approval (Phase 3B); the batch decision
+      // resumes the graph. The tokens burned before parking are charged now,
+      // so the resume (a fresh usage sink) adds to them instead of replacing
+      // them.
+      await updateRun(runId, {
+        status: "awaiting_approval",
+        tokens_used: usage.total() + (await persistedTokensUsed(runId)),
       });
-      return { status: "succeeded", result: finalState.result };
+      return { status: "awaiting_approval" };
     }
 
-    const failedChildren = finalState.children.filter(
-      (child) => child.status !== "succeeded",
-    ).length;
-    const failure =
-      failedChildren > 0
-        ? `All ${failedChildren} specialist run(s) failed to produce a result.`
-        : "The supervisor could not produce a result.";
-    await appendRunEvent(runId, "error", { message: failure });
-    await failRun(runId, failure);
-    return { status: "failed" };
+    return await completeSupervisorRun(runId, finalState, usage);
   } catch (error) {
     if (error instanceof RunPausedError) {
       await updateRun(runId, { status: "paused" });
@@ -908,8 +1035,143 @@ async function runSupervisorInternal(
     if (error instanceof RunCancelledError) {
       return { status: "cancelled" };
     }
+    if (isGraphInterrupt(error)) {
+      // Parked on the batch approval — the edge case where the interrupt
+      // rejected the invoke instead of coming back on the result.
+      await updateRun(runId, { status: "awaiting_approval" });
+      return { status: "awaiting_approval" };
+    }
     const message = error instanceof Error ? error.message : String(error);
     console.error("[supervisor] run failed:", message);
+    await appendRunEvent(runId, "error", { message: truncate(message, 300) });
+    await failRun(runId, message);
+    return { status: "failed" };
+  }
+}
+
+/**
+ * Shared tail: persists a finished supervisor run — the answer first (the
+ * transcript step reads it from the run row), or the failure. Used by both
+ * the first invoke and the approval-decision resume (Phase 3B).
+ */
+async function completeSupervisorRun(
+  runId: string,
+  finalState: SupervisorStateType,
+  usage: UsageSink,
+): Promise<{ status: string; result?: string }> {
+  if (finalState.result) {
+    // The answer is stored on the run row first; the visible transcript row
+    // is written by the caller's retryable `persist-run-transcript` step.
+    // The write is strict — without the answer on the run row the
+    // transcript step would have nothing to publish.
+    await updateRunStrict(runId, {
+      status: "succeeded",
+      result: { answer: finalState.result },
+      model: finalState.finalModel,
+      tokens_used: usage.total(),
+      finished_at: new Date().toISOString(),
+    });
+    return { status: "succeeded", result: finalState.result };
+  }
+
+  const failedChildren = finalState.children.filter(
+    (child) => child.status !== "succeeded",
+  ).length;
+  const failure =
+    failedChildren > 0
+      ? `All ${failedChildren} specialist run(s) failed to produce a result.`
+      : "The supervisor could not produce a result.";
+  await appendRunEvent(runId, "error", { message: failure });
+  await failRun(runId, failure);
+  return { status: "failed" };
+}
+
+/**
+ * Resumes a supervisor run parked on its batch approval (Phase 3B, ADR §7).
+ *
+ * Re-invokes the supervisor graph with `Command({ resume })` — the
+ * `approve_actions` node re-reads the batch rows and continues only when the
+ * whole batch is decided. Approval-mode dispatch decides here: a supervisor
+ * run resumes its own graph, never the single-agent one (their checkpoint
+ * channels differ).
+ */
+export async function resumeSupervisorRun(input: {
+  runId: string;
+  userId: string;
+}): Promise<{ status: string; result?: string }> {
+  return await withPerfScope({ kind: "agent", runId: input.runId }, () =>
+    resumeSupervisorRunInternal(input),
+  );
+}
+
+async function resumeSupervisorRunInternal(input: {
+  runId: string;
+  userId: string;
+}): Promise<{ status: string; result?: string }> {
+  const { runId, userId } = input;
+  const usage = makeUsageSink();
+
+  const checkpointer = await getCheckpointer();
+  if (!checkpointer) {
+    await failRun(runId, "DATABASE_URL is not set — cannot resume the run.");
+    return { status: "failed" };
+  }
+
+  const { data: savedRun } = await supabaseAdmin()
+    .from("agent_runs")
+    .select("goal, model")
+    .eq("id", runId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  const row = savedRun as { goal?: string; model?: string | null } | null;
+  if (!row) return { status: "cancelled" };
+  const preferredModel = row.model ?? undefined;
+  if (preferredModel) await primeMobileModel(preferredModel);
+
+  const context = await loadRunContext(runId);
+  const pool = await loadSpecialistPool(userId, context?.agent_id ?? null);
+
+  const compiled = buildSupervisorGraph({
+    runId,
+    userId,
+    goal: row.goal ?? "",
+    pool,
+    ownerAgentId: context?.agent_id ?? null,
+    threadId: context?.thread_id ?? null,
+    preferredModel,
+    usage,
+  }).compile({ checkpointer });
+
+  try {
+    const finalState = (await compiled.invoke(
+      new Command({ resume: true }) as never,
+      { configurable: { thread_id: `agent-run-${runId}` }, recursionLimit: 60 },
+    )) as SupervisorStateType;
+
+    if (hasInterrupts(finalState)) {
+      // A second decision round is still open — park again.
+      await updateRun(runId, {
+        status: "awaiting_approval",
+        tokens_used: usage.total() + (await persistedTokensUsed(runId)),
+      });
+      return { status: "awaiting_approval" };
+    }
+
+    return await completeSupervisorRun(runId, finalState, usage);
+  } catch (error) {
+    if (error instanceof RunPausedError) {
+      await updateRun(runId, { status: "paused" });
+      return { status: "paused" };
+    }
+    if (error instanceof RunCancelledError) {
+      return { status: "cancelled" };
+    }
+    if (isGraphInterrupt(error)) {
+      await updateRun(runId, { status: "awaiting_approval" });
+      return { status: "awaiting_approval" };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[supervisor] resume failed:", message);
     await appendRunEvent(runId, "error", { message: truncate(message, 300) });
     await failRun(runId, message);
     return { status: "failed" };

@@ -267,6 +267,45 @@ describe("run → task wiring", () => {
     );
   });
 
+  it("cancelling a run expires its pending batch approvals", async () => {
+    const fake = fakeClient({
+      result: { data: [{ id: "child-1" }], error: null },
+    });
+    const { sync } = fakeSync();
+    await cancelRun("user-1", "run-1", { client: fake.client, sync });
+
+    // The approvals of the run tree — the run's own batch rows first — go
+    // to `expired` (a denial) so no card can decide actions for a run that
+    // no longer exists.
+    const approvals = fake.calls.findIndex(
+      (call) => call.op === "from" && call.args[0] === "approvals",
+    );
+    assert.ok(approvals >= 0, "the run's approvals were not touched");
+    const after = fake.calls.slice(approvals + 1);
+
+    const update = after.find((call) => call.op === "update");
+    const patch = update?.args[0] as { status?: string; decided_at?: unknown };
+    assert.equal(patch?.status, "expired");
+    assert.equal(typeof patch?.decided_at, "string");
+
+    const scope = after.find((call) => call.op === "in");
+    assert.deepEqual(scope?.args, ["run_id", ["run-1", "child-1"]]);
+    const pendingOnly = after.find((call) => call.op === "eq");
+    assert.deepEqual(pendingOnly?.args, ["status", "pending"]);
+  });
+
+  it("a failing approval expiry never breaks the cancellation", async () => {
+    const fake = fakeClient({
+      result: { data: null, error: { message: "approvals unreachable" } },
+    });
+    const { sync, calls } = fakeSync();
+    await cancelRun("user-1", "run-1", { client: fake.client, sync });
+    // The run and its children still went through, tasks included.
+    assert.ok(
+      calls.some((call) => call.runId === "run-1" && call.phase === "cancel"),
+    );
+  });
+
   it("a resume reconciles the task on entry", async () => {
     const calls: Array<{ runId: string; phase: string }> = [];
     await reconcileTaskOnResume("run-1", async (input) => {

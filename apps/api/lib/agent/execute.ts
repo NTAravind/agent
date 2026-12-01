@@ -1,8 +1,9 @@
-import { runAgent, type RunAgentInput } from "@/lib/agent/graph";
-import { runSupervisor } from "@/lib/agent/supervisor";
+import { runAgent, resumeAgentRun, type RunAgentInput } from "@/lib/agent/graph";
+import { runSupervisor, resumeSupervisorRun } from "@/lib/agent/supervisor";
 import { runGroup } from "@/lib/agent/group";
 import { selectRunDispatch, resolveApprovalMode } from "@/lib/agent/dispatch";
 import { listPendingByRunTree } from "@/lib/approvals";
+import type { Approval } from "@agent/shared";
 import { updateRun } from "@/lib/agent/runs";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { syncRunTask } from "@/lib/work-tasks/run-sync";
@@ -27,26 +28,72 @@ export async function reconcileTaskOnResume(
 }
 
 /**
+ * Restores the parked status of a run that was paused while waiting for an
+ * approval decision — and returns `awaiting_approval`, or `null` when the
+ * run may resume normally.
+ *
+ * A graph resume of such a run would `invoke(null)`: the interrupt would
+ * resume with an undefined value and the tool gate would read the
+ * still-pending row as denied. The approval decision itself resumes the
+ * graph later, so the only correct move here is to put the run back where
+ * the user left it.
+ *
+ * Covers both approval shapes — a Phase 2 tool card and a Phase 3B batch
+ * item are the same `approvals` rows — and an item past its TTL counts as
+ * decided (expired = denied), so an expired batch never blocks a resume.
+ */
+export async function restoreParkedApprovalStatus(input: {
+  runId: string;
+  userId: string;
+  /** Test seam: the pending approvals of the run tree. */
+  listPending?: (runId: string, userId: string) => Promise<Approval[]>;
+  /** Test seam: the status write. */
+  writeStatus?: (runId: string, status: "awaiting_approval") => Promise<void>;
+}): Promise<"awaiting_approval" | null> {
+  const listPending = input.listPending ?? listPendingByRunTree;
+  const writeStatus =
+    input.writeStatus ??
+    ((runId: string, status: "awaiting_approval") => updateRun(runId, { status }));
+
+  const pending = await listPending(input.runId, input.userId);
+  const undecided = pending.filter(
+    (approval) =>
+      approval.status === "pending" &&
+      (!approval.expires_at ||
+        new Date(approval.expires_at).getTime() > Date.now()),
+  );
+  if (undecided.length === 0) return null;
+
+  await writeStatus(input.runId, "awaiting_approval");
+  return "awaiting_approval";
+}
+
+/**
  * Entry point for every durable agent run — picks the graph for the run's
  * agent. Supervisor agents fan out to specialist children (delegate → fan_out
  * → verify → merge); everything else runs the single-agent research graph.
  * Lives outside graph.ts so the single graph never imports the supervisor.
  */
-export async function executeRun(
-  input: RunAgentInput,
-): Promise<{ status: string; result?: string }> {
+/** The run row fields dispatch reads (shared by execute and resume). */
+type DispatchRunRow = {
+  agent_id?: string | null;
+  group_id?: string | null;
+  parent_run_id?: string | null;
+};
+
+/** Reads the run row and resolves which graph the run belongs to. */
+async function selectDispatchForRun(
+  runId: string,
+  userId: string,
+): Promise<{ runRow: DispatchRunRow | null; groupId: string | null; kind: ReturnType<typeof selectRunDispatch> }> {
   const { data: run } = await supabaseAdmin()
     .from("agent_runs")
     .select("agent_id, group_id, parent_run_id")
-    .eq("id", input.runId)
-    .eq("user_id", input.userId)
+    .eq("id", runId)
+    .eq("user_id", userId)
     .maybeSingle();
 
-  const runRow = run as {
-    agent_id?: string | null;
-    group_id?: string | null;
-    parent_run_id?: string | null;
-  } | null;
+  const runRow = run as DispatchRunRow | null;
   const groupId = runRow?.group_id ?? null;
   const agentId = runRow?.agent_id ?? null;
   const parentRunId = runRow?.parent_run_id ?? null;
@@ -57,7 +104,7 @@ export async function executeRun(
       .from("agents")
       .select("is_supervisor")
       .eq("id", agentId)
-      .eq("user_id", input.userId)
+      .eq("user_id", userId)
       .maybeSingle();
     isSupervisor = Boolean(
       agent && (agent as { is_supervisor?: boolean }).is_supervisor,
@@ -70,11 +117,21 @@ export async function executeRun(
     agentId,
     isSupervisor,
   });
+  return { runRow, groupId, kind };
+}
+
+export async function executeRun(
+  input: RunAgentInput,
+): Promise<{ status: string; result?: string }> {
+  const { runRow, groupId, kind } = await selectDispatchForRun(
+    input.runId,
+    input.userId,
+  );
   // A delegated child always runs in `deny` (ADR §7, Phase 3B) — including
   // on a resume, which used to fall back to `gate` and could park it.
   const approvalMode = resolveApprovalMode({
     kind,
-    isChild: Boolean(parentRunId),
+    isChild: Boolean(runRow?.parent_run_id),
     requested: input.approvalMode,
   });
   if (kind === "group" && groupId) {
@@ -125,18 +182,12 @@ export async function resumeExecution(input: {
 
   // A run paused while parked on an approval must NOT be graph-resumed:
   // `invoke(null)` would resume the interrupt with an undefined value and the
-  // tool gate would read the still-pending row as denied. Restore the parked
-  // status instead — the approval decision itself resumes the graph later.
-  const pending = await listPendingByRunTree(input.runId, input.userId);
-  const undecided = pending.filter(
-    (approval) =>
-      !approval.expires_at ||
-      new Date(approval.expires_at).getTime() > Date.now(),
-  );
-  if (undecided.length > 0) {
-    await updateRun(input.runId, { status: "awaiting_approval" });
-    return { status: "awaiting_approval" };
-  }
+  // tool gate would read the still-pending row as denied.
+  const restored = await restoreParkedApprovalStatus({
+    runId: input.runId,
+    userId: input.userId,
+  });
+  if (restored) return { status: restored };
 
   // A routine-fired run keeps its approval policy across a resume: the
   // routine's `approval_mode` decides whether a sensitive call parks the run.
@@ -160,4 +211,24 @@ export async function resumeExecution(input: {
     resume: true,
     approvalMode,
   });
+}
+
+/**
+ * Resume entry for an approval decision (`approval/decided`, Phase 3B).
+ *
+ * Same dispatch rule as `executeRun`: a supervisor run parked on its batch
+ * approval resumes **its own graph** — its checkpoint channels differ from
+ * the single-agent graph, so routing a supervisor decision through
+ * `resumeAgentRun` would resume the wrong graph. Group and single-agent runs
+ * keep the existing single-agent resume.
+ */
+export async function resumeAfterApproval(input: {
+  runId: string;
+  userId: string;
+}): Promise<{ status: string; result?: string }> {
+  const { kind } = await selectDispatchForRun(input.runId, input.userId);
+  if (kind === "supervisor") {
+    return await resumeSupervisorRun(input);
+  }
+  return await resumeAgentRun(input);
 }
