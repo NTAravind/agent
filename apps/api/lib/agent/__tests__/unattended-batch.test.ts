@@ -214,11 +214,23 @@ describe("an unattended (routine) run's round", () => {
     const { deps, parked } = fakeDeps(store); // no unattended flag
 
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK }, deps),
+      () =>
+        runApproveActions(
+          {
+            rootTaskId: ROOT_TASK,
+            // The round's recorded research: both targets were found in it,
+            // so neither is provenance-flagged and the batch stays open.
+            children: [
+              { answer: proposals.map((proposal) => String((proposal.args as { to: string }).to)).join(" ") },
+            ],
+          },
+          deps,
+        ),
       (error) => /graph parked/.test(String(error)),
     );
 
     assert.equal(inserts.length, 1, "the interactive run raises its batch");
+    assert.equal(inserts[0].every((row) => row.flagged === false), true);
     assert.deepEqual(parked, [RUN], "and parks on it");
   });
 

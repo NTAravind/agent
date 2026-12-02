@@ -90,7 +90,10 @@ function sends(
 ): ProposedAction[] {
   return Array.from({ length: count }, (_, offset) => {
     const index = firstIndex + offset;
-    const args = { title: `Outreach email ${index}` };
+    // The mock send stands in as a creation-shaped `create_task`, so the
+    // args must satisfy the real schema — the safeguards drop what the
+    // gate's proposal builder would also have refused (step 3).
+    const args = { listId: "99999999-9999-4999-8999-999999999999", title: `Outreach email ${index}` };
     return {
       tool: SEND_TOOL,
       args,

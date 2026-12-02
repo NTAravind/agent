@@ -104,6 +104,22 @@ function batchRows(
   }));
 }
 
+/** The round's research record — what the provenance check reads (step 3). */
+function research(proposals: ProposedAction[]): {
+  children: Array<{ answer: string }>;
+} {
+  return {
+    children: [
+      {
+        answer: proposals
+          .map((proposal) => String((proposal.args as { to?: unknown }).to ?? ""))
+          .filter(Boolean)
+          .join(" "),
+      },
+    ],
+  };
+}
+
 /** Thrown by the fake interrupt exactly like LangGraph parks a graph. */
 class Parked extends Error {
   readonly value: unknown;
@@ -162,7 +178,7 @@ describe("the approve-actions step", () => {
     const { deps, parked, interrupts, events, notifications } = fakeDeps(store);
 
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK }, deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(proposals) }, deps),
       (error) => error instanceof Parked,
     );
 
@@ -212,7 +228,11 @@ describe("the approve-actions step", () => {
     await assert.rejects(
       () =>
         runApproveActions(
-          { rootTaskId: ROOT_TASK, flaggedDigests: [proposals[1].args_digest] },
+          {
+            rootTaskId: ROOT_TASK,
+            flaggedDigests: [proposals[1].args_digest],
+            ...research(proposals),
+          },
           deps,
         ),
       (error) => error instanceof Parked,
@@ -235,6 +255,47 @@ describe("the approve-actions step", () => {
     assert.equal(notifications[0].flagged, 1);
 
     // An undecided batch still parks exactly once, flagged or not.
+    assert.deepEqual(parked, [RUN]);
+  });
+
+  it("drops a schema-invalid proposal with one run event, not a row (step 3)", async () => {
+    const valid = makeProposals(2);
+    const invalid: ProposedAction = {
+      tool: "create_task",
+      args: { title: "Missing list" },
+      args_digest: approvalInputDigest({ title: "Missing list" }),
+      rationale: "Create the follow-up task",
+      child_task_id: CHILD_TASK,
+      child_run_id: CHILD_RUN,
+    };
+    const { store, inserts } = fakeStore({ proposals: [...valid, invalid] });
+    const { deps, parked, events } = fakeDeps(store);
+
+    await assert.rejects(
+      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(valid) }, deps),
+      (error) => error instanceof Parked,
+    );
+
+    // The invalid proposal never becomes a row; the valid ones do.
+    assert.equal(inserts.length, 1);
+    assert.equal(inserts[0].length, 2);
+    assert.deepEqual(
+      inserts[0].map((row) => row.args_digest),
+      valid.map((entry) => entry.args_digest),
+    );
+
+    // One run event says what was dropped and why — never silently lost.
+    const dropped = events.find(
+      (event) => event.payload.message === "proposals dropped by the batch safeguards",
+    );
+    assert.ok(dropped, "the drop is reported as a run event");
+    assert.equal(dropped.payload.dropped, 1);
+    assert.match(
+      String(dropped.payload.reasons),
+      /create_task: args fail the create_task schema/,
+    );
+
+    // The run still parks on the survivors.
     assert.deepEqual(parked, [RUN]);
   });
 
@@ -263,12 +324,13 @@ describe("the approve-actions step", () => {
   });
 
   it("parks again when a resume arrives with items still open", async () => {
-    const { store, inserts, setRows } = fakeStore({ proposals: makeProposals(10) });
+    const proposals = makeProposals(10);
+    const { store, inserts, setRows } = fakeStore({ proposals });
 
     // Pass 1: the batch is raised and the run parks.
     const first = fakeDeps(store);
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK }, first.deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(proposals) }, first.deps),
       (error) => error instanceof Parked,
     );
     assert.equal(first.parked.length, 1);
@@ -286,7 +348,7 @@ describe("the approve-actions step", () => {
     // The resume supplies a value; the step must re-park, not merge.
     const second = fakeDeps(store, { resumes: 1 });
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK }, second.deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(proposals) }, second.deps),
       (error) => error instanceof Parked,
     );
     assert.ok(second.parked.length >= 2, "the run parks again instead of merging");

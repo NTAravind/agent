@@ -40,10 +40,13 @@ export async function GET(
 /**
  * POST /api/approvals/batch/:batchId — decide the batch.
  *
- * Body: `{ decisions: [{ id, decision }] }` and/or `{ all: "approve" | "deny" }`.
+ * Body: `{ decisions: [{ id, decision }] }` and/or `{ all: "approve" | "deny" }`,
+ * plus `confirm: { count, distinctTargets }` which **approve-all requires**:
+ * the server recomputes both numbers from the stored rows and rejects a
+ * mismatch, so the user can never approve more than the card showed.
  *
  * - **atomic**: the whole request is validated first; one unknown, foreign
- *   or flagged item id rejects the request and writes nothing;
+ *   or verify-flagged item id rejects the request and writes nothing;
  * - **ownership**: only the batch's owner can decide it (404 otherwise);
  * - **expired = denied**: an item past its 24 h TTL is stored as `expired`,
  *   so approving too late never approves;
@@ -54,7 +57,8 @@ export async function GET(
  *   items; a partial decision or a replay leaves it parked on the rows.
  *
  * This is the only path that decides a batch item (the single-item endpoint
- * refuses them with 409).
+ * refuses them with 409). A provenance-flagged item is decidable here — one
+ * per-item approve is the user's override; a verify-flagged one is not.
  */
 export async function POST(
   request: Request,
@@ -66,6 +70,7 @@ export async function POST(
     const body = (await request.json().catch(() => ({}))) as {
       decisions?: unknown;
       all?: unknown;
+      confirm?: unknown;
     };
 
     let decisions: Array<{ id: string; decision: BatchDecision }> | undefined;
@@ -125,6 +130,11 @@ export async function POST(
       request: {
         ...(decisions?.length ? { decisions } : {}),
         ...(all ? { all } : {}),
+        // Shape (numbers) is validated by the planner together with the
+        // batch it is checked against — one place owns the rule.
+        ...(body.confirm !== undefined
+          ? { confirm: body.confirm as { count: number; distinctTargets: number } }
+          : {}),
       },
     });
     if (!outcome.ok) {

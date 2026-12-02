@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  approvedCallsOf,
   buildBatchView,
   decideBatchApprovals,
   planBatchDecisions,
@@ -185,13 +186,50 @@ describe("the batch card (step 4, GET)", () => {
     assert.equal(batch.counts.flagged, 1);
     assert.equal(batch.items.length, 1, "flagged items are not among the decidable ones");
   });
+
+  it("shows a provenance flag on its item with the reason and targets (step 3)", () => {
+    const rows: BatchRowSource[] = [
+      row({ id: "row-1", args: { to: "alice@example.com" } }),
+      row({
+        id: "row-2",
+        flagged: true,
+        reason: "Send it [flag:target_not_in_research]",
+        args: { to: "stranger@example.com" },
+      }),
+      row({ id: "row-3", flagged: true }), // verify-flagged: no marker
+    ];
+
+    const batch = buildBatchView({ batchId: BATCH, rows });
+
+    assert.ok(batch);
+    // The decidable list carries the provenance flag with its reason and
+    // the extracted recipients; verify's verdict stays in `flagged`.
+    assert.deepEqual(
+      batch.items.map((item) => item.id),
+      ["row-1", "row-2"],
+    );
+    assert.equal(batch.items[1].flagReason, "target_not_in_research");
+    assert.deepEqual(batch.items[1].targets, ["stranger@example.com"]);
+    assert.deepEqual(batch.items[0].targets, ["alice@example.com"]);
+    assert.equal(batch.items[1].rationale, "Send it [flag:target_not_in_research]");
+    assert.deepEqual(
+      batch.flagged.map((item) => item.id),
+      ["row-3"],
+    );
+    assert.equal(batch.counts.flagged, 1);
+    assert.equal(batch.counts.pending, 2);
+    assert.equal(batch.decided, false);
+  });
 });
 
 describe("deciding a batch (step 4, plan)", () => {
   it("plans one status per pending item, 'all' included", () => {
     const rows = [row({ id: "row-1" }), row({ id: "row-2" }), row({ id: "row-3" })];
 
-    const planned = planBatchDecisions({ rows, request: { all: "approve" } });
+    const planned = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 3, distinctTargets: 1 } },
+    });
 
     assert.ok(planned.ok);
     assert.deepEqual(
@@ -203,6 +241,59 @@ describe("deciding a batch (step 4, plan)", () => {
       ],
     );
     assert.equal(planned.plan.decided, true);
+  });
+
+  it("approve-all requires a confirm that matches the batch (step 3)", () => {
+    const rows = [row({ id: "row-1" }), row({ id: "row-2" })];
+
+    const missing = planBatchDecisions({ rows, request: { all: "approve" } });
+    assert.equal(missing.ok, false);
+    if (!missing.ok) {
+      assert.equal(missing.status, 400);
+      assert.match(missing.message, /requires confirm/);
+    }
+
+    const wrongCount = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 5, distinctTargets: 1 } },
+    });
+    assert.equal(wrongCount.ok, false);
+    if (!wrongCount.ok) {
+      assert.equal(wrongCount.status, 400);
+      assert.match(wrongCount.message, /expected \{ count: 2, distinctTargets: 1 \}/);
+    }
+
+    const wrongTargets = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 2, distinctTargets: 9 } },
+    });
+    assert.equal(wrongTargets.ok, false);
+
+    const right = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 2, distinctTargets: 1 } },
+    });
+    assert.ok(right.ok, "the matching confirm is accepted");
+  });
+
+  it("counts distinct targets — not rows — in the confirm", () => {
+    const rows = [
+      row({ id: "row-1", args: { to: "a@example.com" } }),
+      row({ id: "row-2", args: { to: "b@example.com" } }),
+      row({ id: "row-3", args: { to: "b@example.com" } }),
+    ];
+
+    const wrong = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 3, distinctTargets: 3 } },
+    });
+    assert.equal(wrong.ok, false, "two rows share one recipient");
+
+    const right = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 3, distinctTargets: 2 } },
+    });
+    assert.ok(right.ok);
   });
 
   it("mixes per-item approve and deny", () => {
@@ -249,7 +340,7 @@ describe("deciding a batch (step 4, plan)", () => {
     }
   });
 
-  it("refuses a flagged item, and 'all' skips flagged items", () => {
+  it("refuses a verify-flagged item, and 'all' skips it (closing it as expired)", () => {
     const rows = [row({ id: "row-1", flagged: true }), row({ id: "row-2" })];
 
     const named = planBatchDecisions({
@@ -258,19 +349,110 @@ describe("deciding a batch (step 4, plan)", () => {
     });
     assert.equal(named.ok, false);
 
-    const all = planBatchDecisions({ rows, request: { all: "approve" } });
+    const all = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 1, distinctTargets: 1 } },
+    });
     assert.ok(all.ok);
     assert.deepEqual(
-      all.plan.writes.map((write) => write.id),
-      ["row-2"],
-      "the flagged item is never approved, not even by 'all'",
+      all.plan.writes.map((write) => [write.id, write.status]),
+      [
+        ["row-2", "approved"],
+        ["row-1", "expired"],
+      ],
+      "the verify-flagged item is never approved, not even by 'all' — the close expires it",
     );
+  });
+
+  it("lets a provenance-flagged item be approved item by item (override)", () => {
+    const rows = [
+      row({
+        id: "row-1",
+        flagged: true,
+        reason: "Send it [flag:target_not_in_research]",
+        args: { to: "stranger@example.com" },
+      }),
+      row({ id: "row-2", args: { to: "alice@example.com" } }),
+    ];
+
+    // Naming the flagged item is the user's explicit override — allowed,
+    // because its reason carries the provenance marker (not verify's verdict).
+    const planned = planBatchDecisions({
+      rows,
+      request: {
+        decisions: [
+          { id: "row-1", decision: "approve" },
+          { id: "row-2", decision: "deny" },
+        ],
+      },
+    });
+    assert.ok(planned.ok);
+    assert.deepEqual(
+      planned.plan.writes.map((write) => [write.id, write.status]),
+      [
+        ["row-1", "approved"],
+        ["row-2", "denied"],
+      ],
+    );
+    assert.equal(planned.plan.decided, true);
+
+    // …and only the approved override executes.
+    const statusById = new Map(
+      planned.ok ? planned.plan.writes.map((write) => [write.id, write.status] as const) : [],
+    );
+    const resulting = rows.map((entry) => ({
+      id: entry.id,
+      tool_name: entry.tool_name,
+      args: entry.args,
+      args_digest: entry.args_digest ?? null,
+      status: statusById.get(entry.id) ?? entry.status,
+      expires_at: entry.expires_at,
+      flagged: entry.flagged ?? false,
+      reason: entry.reason,
+    }));
+    assert.deepEqual(
+      approvedCallsOf(resulting).map((call) => call.id),
+      ["row-1"],
+      "the override executes only that item",
+    );
+  });
+
+  it("approve-all skips a provenance flag and closes it as expired", () => {
+    const rows = [
+      row({
+        id: "row-1",
+        flagged: true,
+        reason: "Send it [flag:duplicate_target]",
+        args: { to: "stranger@example.com" },
+      }),
+      row({ id: "row-2", args: { to: "a@example.com" } }),
+      row({ id: "row-3", args: { to: "b@example.com" } }),
+    ];
+
+    const planned = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 2, distinctTargets: 2 } },
+    });
+    assert.ok(planned.ok);
+    assert.deepEqual(
+      planned.plan.writes.map((write) => [write.id, write.status]),
+      [
+        ["row-2", "approved"],
+        ["row-3", "approved"],
+        ["row-1", "expired"],
+      ],
+      "the flagged item is never approved by 'all' — the batch close expires it",
+    );
+    assert.equal(planned.plan.decided, true);
   });
 
   it("stores an approval requested after the TTL as expired", () => {
     const rows = [row({ id: "row-1", expires_at: past })];
 
-    const planned = planBatchDecisions({ rows, request: { all: "approve" } });
+    const planned = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 1, distinctTargets: 1 } },
+    });
 
     assert.ok(planned.ok);
     assert.deepEqual(planned.plan.writes, [{ id: "row-1", status: "expired" }]);
@@ -315,7 +497,7 @@ describe("decideBatchApprovals (step 4, write)", () => {
     const outcome = await decideBatchApprovals({
       batchId: BATCH,
       userId: USER,
-      request: { all: "approve" },
+      request: { all: "approve", confirm: { count: 2, distinctTargets: 1 } },
       store,
     });
 
@@ -353,7 +535,7 @@ describe("decideBatchApprovals (step 4, write)", () => {
 
   it("a replay reports the same statuses and never resumes twice", async () => {
     const { store } = fakeDecisionStore([row({ id: "row-1" }), row({ id: "row-2" })]);
-    const request = { all: "approve" as const };
+    const request = { all: "approve" as const, confirm: { count: 2, distinctTargets: 1 } };
 
     const first = await decideBatchApprovals({ batchId: BATCH, userId: USER, request, store });
     assert.ok(first.ok);
@@ -505,6 +687,17 @@ describe("the batch endpoints (source)", () => {
     assert.ok(supervisor.includes("await notify({"));
     assert.ok(supervisor.includes("notifyBatchApproval"));
   });
+
+  it("approve-all carries the server-checked confirm through (step 3)", () => {
+    assert.ok(route.includes("body.confirm as { count: number; distinctTargets: number }"));
+    const plan = source("lib/agent/approval-batch.ts");
+    assert.ok(plan.includes("Approving all unflagged items requires confirm"));
+    assert.ok(plan.includes("confirm does not match this batch"));
+    // The safeguards run before the card is built, from the recorded research.
+    const supervisor = source("lib/agent/supervisor.ts");
+    assert.ok(supervisor.includes("corpus,"));
+    assert.ok(supervisor.includes("proposals dropped by the batch safeguards"));
+  });
 });
 
 // --- Step 6: what merge reports --------------------------------------------
@@ -551,6 +744,22 @@ describe("the merge report (step 6)", () => {
       executed: 1,
       denied: 1,
       skipped: 1,
+      flagged: 2,
+    });
+  });
+
+  it("reports an override-approved provenance flag as executed, not flagged", () => {
+    const batchItems = items([
+      { status: "approved", flagged: true }, // the user overrode it
+      { status: "denied" },
+      { status: "expired", flagged: true }, // never decided — still a flag
+      { status: "pending", flagged: true },
+    ]);
+
+    assert.deepEqual(roundDecisionReport(batchItems), {
+      executed: 1,
+      denied: 1,
+      skipped: 0,
       flagged: 2,
     });
   });

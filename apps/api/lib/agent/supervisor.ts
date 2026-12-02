@@ -400,9 +400,22 @@ export type ApproveActionsDeps = {
  * normally. A batch that already exists on such a run (raised before this
  * rule applied) still follows the decided/park rules below, so a legacy
  * parked run resumes exactly as it used to.
+ *
+ * **Safeguards (follow-up step 3):** before the card is built, every
+ * proposal passes the deterministic checks — schema and size caps, and the
+ * provenance/duplicate flags computed against the round's recorded research
+ * (`state.children` answers + `state.verification`). What the safeguards
+ * drop never becomes a row; it is reported as one run event.
  */
 export async function runApproveActions(
-  state: { rootTaskId: string | null; flaggedDigests?: string[] },
+  state: {
+    rootTaskId: string | null;
+    flaggedDigests?: string[];
+    /** The round's specialist answers — part of the provenance corpus. */
+    children?: ReadonlyArray<{ answer?: string }>;
+    /** The cross-checker's notes — also part of the corpus. */
+    verification?: string;
+  },
   deps: ApproveActionsDeps,
 ): Promise<Partial<SupervisorStateType>> {
   const { runId, userId, nodeEvent, appendRunEvent } = deps;
@@ -410,6 +423,11 @@ export async function runApproveActions(
     deps.parkRun ?? ((id: string) => updateRun(id, { status: "awaiting_approval" }));
   const interruptFn = deps.interrupt ?? ((value: unknown) => interrupt(value));
   const notify = deps.notify ?? notifyBatchApproval;
+  /** What the task recorded: the research the provenance check reads. */
+  const corpus = [
+    ...(state.children ?? []).map((child) => child.answer ?? ""),
+    state.verification ?? "",
+  ];
 
   await nodeEvent("approve_actions", "node_start");
   if (!state.rootTaskId) {
@@ -452,14 +470,28 @@ export async function runApproveActions(
       runId,
       userId,
       rootTaskId: state.rootTaskId,
+      corpus,
       ...(state.flaggedDigests && state.flaggedDigests.length > 0
         ? { flaggedDigests: state.flaggedDigests }
         : {}),
       ...(deps.store ? { store: deps.store } : {}),
     });
+    if (batch.dropped.length > 0) {
+      // The safeguards refused these proposals — one run event says which
+      // and why, so a dropped action is never silently lost.
+      await appendRunEvent(runId, "message", {
+        node: "approve_actions",
+        message: "proposals dropped by the batch safeguards",
+        dropped: batch.dropped.length,
+        reasons: batch.dropped.map((entry) => `${entry.tool}: ${entry.reason}`),
+      });
+    }
     if (!batch.batchId) {
-      // Nothing was proposed — nothing to decide, nothing to park on.
-      await nodeEvent("approve_actions", "node_end", { skipped: "no proposals" });
+      // Nothing was proposed (or nothing survived) — nothing to decide.
+      await nodeEvent("approve_actions", "node_end", {
+        skipped: "no proposals",
+        ...(batch.dropped.length > 0 ? { dropped: batch.dropped.length } : {}),
+      });
       return {};
     }
 
@@ -474,6 +506,8 @@ export async function runApproveActions(
         approved: batch.summary.approved,
         denied: batch.summary.denied,
         expired: batch.summary.expired,
+        ...(batch.summary.flagged > 0 ? { flagged: batch.summary.flagged } : {}),
+        ...(batch.dropped.length > 0 ? { dropped: batch.dropped.length } : {}),
         ...(pendingCalls.length > 0 ? { executing: pendingCalls.length } : {}),
       });
       return {
@@ -1107,7 +1141,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     if (decisions) {
       lines.push(
         ``,
-        `Sensitive actions proposed this round: ${decisions.executed} executed, ${decisions.denied} denied, ${decisions.skipped} skipped (expired), ${decisions.flagged} flagged by the verifier and not executed.`,
+        `Sensitive actions proposed this round: ${decisions.executed} executed, ${decisions.denied} denied, ${decisions.skipped} skipped (expired), ${decisions.flagged} flagged (verify or provenance) and not executed.`,
       );
     }
     if (state.notExecuted.length > 0) {
