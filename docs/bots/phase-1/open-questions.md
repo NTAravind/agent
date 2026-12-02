@@ -12,7 +12,7 @@ Source verification behind every question is in `assessment.md`; architecture tr
 | **Q2** | Durable approval binding | **Extended by ADR §8** — digest + consume-after-exec + derived key `K` |
 | **Q3** | Routine `queue` semantics | Open (blocks Phase 4) |
 | **Q4** | Child approval mode | **DECIDED (addendum):** `gate` when user-initiated, `deny`/`queue` when unattended; surfacing in ADR §7 |
-| **Q5** | Batch approval shape | Open (blocks batch UI) |
+| **Q5** | Batch approval shape | **DECIDED (Phase 3B):** one approval row per item sharing a `batch_id`; batch-scoped decision endpoint with per-item decisions + approve-all |
 | **Q6** | Memory extraction for durable runs | Open (Phase 3) |
 | **Q7** | MCP tools after round 2 | Open (Phase 3) |
 | **Q8** | General chat routing | **Revised by ADR §1** — delegating chat turns use the supervisor graph, not `runGroup` |
@@ -62,6 +62,26 @@ Applied in `data-model.md` §2, `proposed-architecture.md` §3 rule 4, ADR §4, 
 - Clients cannot write at all (select-only RLS — see `data-model.md` §2).
 
 Applied in `data-model.md` §2 ownership rules and §6.4 actor table.
+
+---
+
+## Decisions recorded (Phase 3B, 2026-12-02)
+
+### Q5 — Batch approval shape — **DECIDED**
+
+**Context:** Spec §8 requires one approval for an N-item action, rendering every item's exact content (`execution-flow.md`, checklist 3.13). The original recommendation was one row with `args.items[]` and an atomic whole-batch decision in v1 (per-item reject deferred to a later refinement).
+
+**Decision (as built in Phase 3B):**
+
+- **One row per item**, all sharing a `batch_id` (`0028_approval_batches.sql`) — not one row with `args.items[]`. Each item keeps its own stored args and digest, so one item can be denied while another is approved, and every decision stays auditable on its own row.
+- **One batch-scoped decision endpoint** (`POST /api/approvals/batch/:batchId`): per-item `decisions[]` plus an `all` shorthand. **Per-item reject ships in v1** (the recommendation had deferred it) — a mixed approve/deny decision is one atomic request.
+- **The item list lives in the approval rows.** The card renders the stored rows and never re-derives them from run state; the round's proposals stay on `work_task.result.proposed_actions` as the source the rows were raised from.
+- **Approve-all is confirmed, not assumed:** the client restates `{ count, distinctTargets }` and the server recomputes both from the stored rows — a mismatch is rejected (`400`). Flagged rows (the verifier's verdict, or a deterministic provenance flag) are excluded from approve-all; a provenance-flagged row stays individually decidable as the user's override.
+- **Expiry = denial** per row (24 h TTL), and one expiry-sweep cron resumes a batch whose rows are all decided or expired.
+
+**Still deferred:** the global approvals inbox and the Phase 6 review UI (Q16, task 5.6's `edits` payload) reuse this shape later; `edits` on the single-item route remains doc drift D3 — the batch route does not use `edits` either.
+
+Applied in `0028_approval_batches.sql`, `0029_approval_flags.sql`, `lib/agent/approval-batch.ts`, `docs/bots/phase-3b-report.md`.
 
 ---
 
@@ -121,9 +141,8 @@ Still open on the **mechanism** (digest column vs. reusing `chat_approval_grants
 
 ### Q5 — Batch approval shape
 **Context:** Spec §8 requires one approval for an N-item action, rendering every item's exact content (`execution-flow.md`, checklist 3.13). No `edits` support exists on the route today (doc drift D3: `API_SPEC.md:170` vs `approvals/[id]/route.ts:17-26`).
-**Open sub-questions:** Does one row hold all items in `args`, or one row with N child rows? Does approve cover the whole batch atomically, or is per-item reject needed inside one approval? Where does the item list live for resume — approval row only, or re-derived from run state?
-**Recommendation:** one row, `args.items[]`, atomic whole-batch decision in v1 (per-item reject = later refinement); the `edits` payload carries per-item edits where supported.
-**Blocking:** Phase 3 (task 3.13) and Phase 5 review (task 5.6, which reuses `edits`).
+**Decision:** see **Q5 — DECIDED (Phase 3B)** above.
+**Blocking:** Phase 3 (task 3.13) and Phase 5 review (task 5.6, which reuses `edits`) — the batch shape is decided; the review inbox reuses it later.
 
 ### Q6 — Memory extraction for durable runs
 **Context:** Extraction fires only on `chat/completed` (`functions.ts:63-73`), sent by ordinary chat (`chat/route.ts:370-376`) and routine outcomes (`scheduler.ts:338-344`) — durable Task Mode runs never extract memories, so a Bot cannot learn from its own work (gap 4).
@@ -165,7 +184,7 @@ Still open on the **mechanism** (digest column vs. reusing `chat_approval_grants
 
 ### Q15 — Routine review inbox: needs a marker column?
 **Context:** Routine-created files in `pending_review` need a place to surface ("review inbox") after the run ends. If a query "my pending_review files" suffices, no schema change; if the inbox must independently track routine context, a marker may be needed (migration-plan Step 9 mentions this).
-**Recommendation:** start with a query over `workspace_files` (`status='pending_review'`) — defer any `0031_*` migration until proven necessary.
+**Recommendation:** start with a query over `workspace_files` (`status='pending_review'`) — defer any `0033_*` migration until proven necessary.
 **Blocking:** Phase 6 planning (before migration-plan Step 9 is either executed or cancelled).
 
 ### Q16 — Global approvals inbox scope

@@ -71,7 +71,7 @@ Secondary: MCP tools disappear after round 2 of every step (#7); chat→durable 
 
 ### Risks added by the Phase 1 addendum
 
-6. **R-6 Client-writable task rows** — Supabase grants DML on public tables to `authenticated` by default, so RLS *policies* alone do not stop a user-JWT client from writing `work_tasks.status` / `result` / `brief.allowed_tools` — i.e. forging completion, the audit trail, or the delegation ceiling. Mitigation: grant-level `revoke insert, update, delete … from authenticated, anon` in `0023` and `0029`, plus a privilege assertion and a JWT-negative test (checklist 2.1, 5.1).
+6. **R-6 Client-writable task rows** — Supabase grants DML on public tables to `authenticated` by default, so RLS *policies* alone do not stop a user-JWT client from writing `work_tasks.status` / `result` / `brief.allowed_tools` — i.e. forging completion, the audit trail, or the delegation ceiling. Mitigation: grant-level `revoke insert, update, delete … from authenticated, anon` in `0023` and `0031`, plus a privilege assertion and a JWT-negative test (checklist 2.1, 5.1).
 7. **R-7 Fan-out arithmetic** — with 20 businesses × 2 stages, per-item children would be 40 > the 25 total cap; wrong batching math either breaches the cap or silently drops per-item personalization. Mitigation: one sizing function with a table-driven test (ADR §4, checklist 3.14).
 8. **R-8 Post-execution approval consume window** — consuming an approval after a successful side effect leaves a crash window in which a retry can double-send. Mitigation: every side-effecting tool must honour the derived key `K = sha256(run_id | tool_name | args_digest)`; a new send tool that skips `K` re-opens risk R-1 (ADR §8).
 

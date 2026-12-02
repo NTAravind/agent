@@ -17,7 +17,7 @@ Phase 3B makes the delegation round safe for sensitive actions: a **child never 
 - **Nullable by design:** rows raised outside a batch (ordinary chat, routines, single approvals) keep `batch_id NULL` and behave exactly as before — asserted by *"an approval raised outside a batch keeps batch_id NULL"* (`lib/__tests__/approval-batch.test.ts`).
 - The migration file itself is under test: *"the migration adds a nullable, indexed batch_id"* asserts the `ADD COLUMN`, the index and the documented rollback.
 - Zero batch rows exist in production so far (nothing has run the new path live); the suite is the gate for this phase.
-- **⚠️ Numbering conflict for your sign-off:** `docs/bots/phase-1/migration-plan.md` reserves `0028_routines_work_task` for **Phase 4** and `0029_workspace` for **Phase 5**, but the numbers were consumed here by `0028_approval_batches` and `0029_approval_flags` (both already applied to the real project, so they cannot be renumbered without a data migration). Phase 4/5 must take `0030`+ instead — **the migration plan needs one line amended; I have not touched that spec file** (per AGENTS.md, spec changes come to you first).
+- **✅ Numbering conflict — resolved (2026-12-02, with your approval):** `docs/bots/phase-1/migration-plan.md` now records `0028_approval_batches` and `0029_approval_flags` as the Phase 3B migrations (both already applied, so they cannot be renumbered without a data migration) and moves the Phase 4/5 steps to `0030`+ (`routines_work_task`, `workspace`, `approvals_drop_legacy_lookup`; a possible Phase 6/7 marker moves to `0033_*`). **Only the numbering changed** — no step's content, order or risk changed.
 
 ---
 

@@ -11,12 +11,16 @@ Numbering continues from `0022_run_thread_context.sql`; timestamped files (`2026
 | 3 | `0025_memories_scope.sql` | 2 | memory scope columns + scope-aware retrieval paths |
 | 4 | `0026_approvals_args_digest.sql` | 2 | approval argument binding + consume marker (D-A) |
 | 5 | `0027_agent_roster.sql` | 3 | delegation roster (ADR §5) |
-| 6 | `0028_routines_work_task.sql` | 4 | routine → task → run |
-| 7 | `0029_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) |
-| 8 | `0030_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback |
-| 9 | — | 6/7 | no migration expected (only if Q15 needs a marker → `0031_*`) |
+| 6 | `0028_approval_batches.sql` | 3B | batch approvals: `approvals.batch_id` + index (**applied**) |
+| 7 | `0029_approval_flags.sql` | 3B | batch item flags: `approvals.flagged` (**applied**) |
+| 8 | `0030_routines_work_task.sql` | 4 | routine → task → run |
+| 9 | `0031_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) |
+| 10 | `0032_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback |
+| 11 | — | 6/7 | no migration expected (only if Q15 needs a marker → `0033_*`) |
 
 > **Phase 2 moves (decided after this plan was written):** step 4 (`0026`, the approval argument binding) is built in **Phase 2**, not Phase 3 (D-A). Step 6 stays Phase 4 but **without** `routines.group_id` — a routine targets a Bot and Phase 4 creates one `work_task` per fire (D-C).
+
+> **Phase 3B moves (decided 2026-12-02):** the batch-approval migrations take `0028` (`approval_batches`) and `0029` (`approval_flags`) — both already applied to the real project, so they cannot be renumbered without a data migration. The Phase 4/5 steps therefore move to `0030`+ (`routines_work_task`, `workspace`, `approvals_drop_legacy_lookup`), and a possible Phase 6/7 marker moves to `0033_*`. **Only the numbering changed** — no step's content, order or risk changed.
 
 ---
 
@@ -75,7 +79,7 @@ The RPCs are **not** the whole surface. Verified today: exactly three direct `.f
 - `args_digest` = the same canonical SHA-256 used by `approvalInputDigest` (`approval-grant.ts:73-81`), computed server-side when the row is created.
 - The execution idempotency key `K = sha256(run_id | tool_name | args_digest)` is **derived at runtime, not stored** — it is reproducible from the row.
 - **Reversible:** drop columns/index.
-- **Backfill:** none. New rows get the digest; pending legacy rows (`NULL`) use the fallback lookup until the 24 h TTL drains them (`approvals.ts:74`). Fallback removal is a **later, separate** migration (Step 8) — never in the same deploy as the code that reads it.
+- **Backfill:** none. New rows get the digest; pending legacy rows (`NULL`) use the fallback lookup until the 24 h TTL drains them (`approvals.ts:74`). Fallback removal is a **later, separate** migration (Step 10) — never in the same deploy as the code that reads it.
 - **Production risk:** low; index build on a small table. Risk is *code* ordering: deploy readers-tolerant-of-NULL first, then writers-that-set-digest, then the cleanup migration.
 
 ## Step 5 — `0027_agent_roster.sql` (Phase 3) — from ADR §5
@@ -86,14 +90,28 @@ The RPCs are **not** the whole surface. Verified today: exactly three direct `.f
 - **Reversible:** `drop table agent_roster`.
 - **Production risk:** low for the schema; the *behavioral* risk is a supervisor that accidentally gains roster rows and silently loses access to specialists — delegation then fails with "target not in roster". Test both directions (empty roster = legacy pool; roster = exactly those Bots).
 
-## Step 6 — `0028_routines_work_task.sql` (Phase 4)
+## Step 6 — `0028_approval_batches.sql` (Phase 3B — **applied**)
+
+- Add `approvals.batch_id uuid` (nullable) + index `idx_approvals_batch`. Every approval a delegated round raises carries the same `batch_id`, so the card is one batch and the batch decision endpoint decides its items together. Rows raised outside a batch (ordinary chat, routines) keep `batch_id` NULL and behave exactly as before.
+- **Reversible:** `alter table approvals drop column if exists batch_id; drop index if exists idx_approvals_batch;` — the column is nullable and nothing else depends on it, so the rollback is clean.
+- **Backfill:** none — existing rows stay outside a batch.
+- **Production risk:** low. The column is additive and nullable; the only hazard is code that assumes every row has a batch (`batch_id is not null` filters must never gate the ordinary approval path).
+
+## Step 7 — `0029_approval_flags.sql` (Phase 3B — **applied**)
+
+- Add `approvals.flagged boolean NOT NULL DEFAULT false`. The `verify` node judges the round's proposals before the lead raises the batch; an item it flags is shown in its own list on the card, is never decidable, and the lead never executes it — whatever the batch decides. Rows raised outside a batch keep the default false.
+- **Reversible:** `alter table approvals drop column if exists flagged;` — the default false means existing rows read as unflagged.
+- **Backfill:** implicit via the default (all existing rows are `false`).
+- **Production risk:** low. The deterministic safeguards of the Phase 3B follow-up need **no** migration of their own — a provenance or duplicate flag rides in the row's `reason` as a trailing `[flag:…]` marker, so a flagged row is still one row with one flag column.
+
+## Step 8 — `0030_routines_work_task.sql` (Phase 4)
 
 - Behavior-only change in `fireRoutine` (`scheduler.ts:116`): insert `work_task` first, then the run with `work_task_id`. **No `routines.group_id`** (D-C): a routine targets a Bot; Phase 4 creates one `work_task` per fire.
 - **Reversible:** code revert (no column is added).
 - **Backfill:** none — past routine runs stay task-less.
 - **Production risk:** the unique `(routine_id, scheduled_for)` idempotency anchor (`scheduler.ts:150-172`) must stay on `agent_runs`. Creating a task *before* the run introduces a failure window (task created, run insert fails) — create both in one transaction or accept an orphan `pending` task swept by a status-timeout. Test: `check-routines.ts` scenario 5 (exactly-once fire) must stay green.
 
-## Step 7 — `0029_workspace.sql` (Phase 5)
+## Step 9 — `0031_workspace.sql` (Phase 5)
 
 - Create private bucket `workspace` + bucket policies mirroring `0002:81-89` / `0011:14-22` (foldername[1] = uid), `workspace_files` table with **select-only RLS** (`data-model.md` §3), `notify pgrst`.
 - **Revoke DML** on `workspace_files` from `authenticated, anon` — `status='kept'` means the file passed the run-end Review Files approval (a gated sensitive action); a client-side update would bypass that gate, and a client-side delete would erase the review trail.
@@ -102,15 +120,15 @@ The RPCs are **not** the whole surface. Verified today: exactly three direct `.f
 - **Backfill:** none (no workspace exists).
 - **Production risk:** storage RLS mistakes are the classic silent failure — a permissive policy exposes objects cross-user. Mandatory tests: (a) user A cannot `GET` user B's object path (same style as the existing bucket policies); (b) a user-JWT client cannot `update`/`delete` `workspace_files` rows (`42501`); (c) `status` can only become `kept` through the approval path (service role). Second risk: Free-tier 1 GB — the purge job must run before real traffic, else writes start failing mid-run (assessment R-4).
 
-## Step 8 — `0030_approvals_drop_legacy_lookup.sql` (Phase 5, after Step 4 + TTL drain)
+## Step 10 — `0032_approvals_drop_legacy_lookup.sql` (Phase 5, after Step 4 + TTL drain)
 
 - Drop the `args_digest is null` fallback path in code; optionally backfill digests for decided rows if audit queries need it (not required).
 - **Precondition check:** `select count(*) from approvals where status='pending' and args_digest is null` = 0.
 - **Reversible:** code revert only.
 
-## Step 9 — Phase 6/7 (no migrations expected)
+## Step 11 — Phase 6/7 (no migrations expected)
 
-Frontend screens and hardening read existing data. Only if Q15 (review inbox for routines) needs a marker column would a `0031_*` appear — decide then.
+Frontend screens and hardening read existing data. Only if Q15 (review inbox for routines) needs a marker column would a `0033_*` appear — decide then.
 
 ---
 
@@ -124,9 +142,10 @@ Frontend screens and hardening read existing data. Only if Q15 (review inbox for
 | 2 | Slow alter on hot `agent_runs` | nullable/no-default only; never NOT NULL |
 | 3 | RPC callers break mid-deploy | additive params; verify `recall_memory`/`search_notes` after |
 | 3 | **Bot/task memory leaks into user-level lists** (raw selects skip the predicate) | the 14-row access-path table in Step 3a; checklist 2.3 + 2.8 isolation tests |
-| 4/8 | Approval lookup reads wrong row / consume races | NULL-tolerant readers first; cleanup only after TTL drain; consume is a conditional update |
+| 4/10 | Approval lookup reads wrong row / consume races | NULL-tolerant readers first; cleanup only after TTL drain; consume is a conditional update |
 | 5 | Supervisor silently loses its specialist pool | roster-empty = open pool; two-direction test |
-| 6 | Duplicate routine occurrences | keep unique `(routine_id, scheduled_for)`; keep `check-routines.ts` green |
-| 7 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; purge job before traffic |
+| 6/7 | A batch row's `batch_id`/`flagged` misread → the card splits, or a flagged item becomes decidable | nullable `batch_id` (rows outside a batch behave exactly as before); `flagged` NOT NULL DEFAULT false; the flags ride in the row's `reason`, so the safeguards need no migration of their own |
+| 8 | Duplicate routine occurrences | keep unique `(routine_id, scheduled_for)`; keep `check-routines.ts` green |
+| 9 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; purge job before traffic |
 
 Rollback per step is dropping the added column/table/policy — no data is destroyed by any reversal except Step 7's bucket drop (documented above).

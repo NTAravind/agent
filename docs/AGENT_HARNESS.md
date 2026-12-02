@@ -419,7 +419,7 @@ sequenceDiagram
   end
 ```
 
-Source of truth is the **row**, not `Command`’s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, some routine fires) never opens a row: a sensitive call is recorded as a **proposal** instead of parking (§7.4). Unattended runs that *do* raise a batch still park today — `not_executed` without parking is Q3, not built.
+Source of truth is the **row**, not `Command`’s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, some routine fires) never opens a row: a sensitive call is recorded as a **proposal** instead of parking (§7.4). An **unattended** run (a routine fire — scheduled or "Run now") never parks on a batch either: its proposals are recorded as `not_executed` on the run result and the round finishes (§7.4).
 
 Sensitive set (`apps/api/lib/approvals.ts`): `write_note`, `delete_task`, `delete_event`, `delete_routine`. Conditional: `update_task` / `update_event` if the row is user-created or unverifiable.
 
@@ -474,12 +474,25 @@ flowchart LR
 
 - **One row per proposal, one shared `batch_id`** (`0028`), a **single park** and **one push** for the whole batch — never one card per child. Rows outside a batch keep `batch_id NULL` and behave exactly as before.
 - **`verify` sees the proposals** in its prompt and may answer with `FLAG: <digest>` lines; only digests the round actually holds are accepted (`parseFlaggedDigests`). Flagged rows are stored `flagged = true` (`0029`): **shown on the card, never decidable, never executed**.
-- **`GET /api/approvals/batch/:batchId`** returns each item's **exact stored args** (never re-derived from model output), rationale and status, with `items` (decidable) split from `flagged`.
-- **`POST /api/approvals/batch/:batchId`** decides per item (`approve`/`deny`) and/or `all`: validated atomically (one unknown/foreign/flagged id rejects the whole request and writes nothing), owner-scoped (404), an item past its **24 h TTL** is stored `expired` (approving too late never approves), an already-decided item keeps its decision (idempotent replay), and the run resumes (`approval/decided`) **only when this request closed the batch**. This is the **only** path that decides a batch item — the single-item endpoint answers 409.
-- On resume the approved items become the tool round's `pendingCalls` **in proposal order with the exact stored args**, and run through the **same `tool_gate` → `tool_exec`** as any other run: ceiling + forbidden tools checked first, `K` + consume-after-effect (§8), one execution per `args_digest`. Denied, expired and flagged items are skipped.
+- **Before the card is built, the deterministic safeguards run in code** (`lib/agent/batch-safeguards.ts`, never in a prompt): the tool schema plus size caps (16 KiB per field, 64 KiB per args) drop a proposal and report it as **one run event**; the per-tool target extraction (`send_email` → to/cc/bcc, `fetch_page` → url, plus a generic target-key fallback) finds each outbound target; a target **absent from the round's recorded research** (the children's answers + the verifier's notes) is flagged `target_not_in_research`, a target **shared by two proposals** is flagged `duplicate_target` on every proposal that carries it, and the batch is capped at 25 items. An empty corpus is **not** a pass — omitting the evidence is exactly what the check exists to catch. A proposal with no outbound target is never provenance-flagged.
+- **The flag reason rides in the row's `reason`** as a trailing `[flag:…]` marker (no migration): `flagged` with **no** marker = the verifier's verdict (never decidable, never executed); `flagged` **with** a marker = a deterministic flag (shown with its reason, individually decidable as the user's override, excluded from approve-all). When both apply, the verifier wins and no marker is written.
+- **`GET /api/approvals/batch/:batchId`** returns each item's **exact stored args** (never re-derived from model output), rationale, status, the **extracted targets** and the flag reason, with `items` (decidable) split from `flagged` (the verifier's).
+- **`POST /api/approvals/batch/:batchId`** decides per item (`approve`/`deny`) and/or `all`: validated atomically (one unknown/foreign/verifier-flagged id rejects the whole request and writes nothing), owner-scoped (404), an item past its **24 h TTL** is stored `expired` (approving too late never approves), an already-decided item keeps its decision (idempotent replay), and the run resumes (`approval/decided`) **only when this request closed the batch**. This is the **only** path that decides a batch item — the single-item endpoint answers 409.
+- **`all: "approve"` needs a `confirm`** — `{ count, distinctTargets }` of the unflagged items *still pending* (what approve-all will approve). The server recomputes both from the stored rows and rejects a mismatch (`400`); a request that would approve nothing (a replay of an already-decided batch) has nothing to confirm and stays idempotent. `all` never covers a flagged row.
+- On resume the approved items become the tool round's `pendingCalls` **in proposal order with the exact stored args**, and run through the **same `tool_gate` → `tool_exec`** as any other run: ceiling + forbidden tools checked first, `K` + consume-after-effect (§8), one execution per `args_digest`. Denied and expired items are skipped; a **verifier**-flagged item is skipped; a **deterministic**-flagged item the user overrode executes — that one item only.
 - Merge reports the round: `executed / denied / skipped (expired) / flagged` counts, in the `node_end` payload and as a line in the merge prompt.
+- **An unattended run never parks** (a routine fire — scheduled or "Run now"): `approve_actions` records the round's proposals as `not_executed` on the run result (`result.not_executed`), raises **no** row, does not park, and the round finishes normally. The proposal list stays in the run result; executing it later is Q3, not built. An interactive run keeps parking.
+- **One expiry sweep, never one per item** (`lib/agent/batch-sweep.ts`, Inngest cron `approval-sweep`, `*/5 * * * *`, concurrency 1): it resumes a parked run whose batch rows are **all decided or expired** (an expired row counts as denied) through the same `approval/decided` path, atomically claiming the run (`awaiting_approval → running`). It never touches a batch with a pending, unexpired item, and it is idempotent — a second tick does nothing.
 
-**Not built (Q3):** an unattended (`deny`/`queue`) run never parks and records `not_executed` — today `approve_actions` parks any run that raised an undecided batch.
+### 7.5 The batch card on the phone (Phase 3B follow-up)
+
+The run screen (`apps/mobile/src/app/run.tsx`) shows **one card per batch**: the run's pending approvals that share a `batch_id` become a single `ApprovalBatchCard`, fetched from `GET /api/approvals/batch/:batchId`.
+
+- **Per item**: approve or deny, each one request; a deterministic-flagged item can still be approved on its own (the user's explicit override); a verifier-flagged item is shown as not executed and has no buttons.
+- **Approve all**: covers the clean items still waiting and opens a confirmation that names the actions and the recipients **before** anything is sent; the request carries `confirm { count, distinctTargets }`, which the server recomputes (§7.4).
+- **Honest states**: a load failure says what failed and offers a retry; a batch with nothing left to decide says that instead of pretending to wait.
+- **After every decision** the card refetches the batch *and* the run, so the screen shows the state the server actually holds.
+- The card is presentational (batch, error, busy and the confirm step come in as props) and its rules live in a pure module (`apps/mobile/src/lib/approval-batch.ts`), so they can be exercised without a device. The mobile app has no test runner: the tests run on node's own runner with `tsx` and a test-only tsconfig (`apps/mobile/tsconfig.test.json`) that aliases `react-native`, `lucide-react-native` and `expo-symbols` to stubs — `npm test --workspace mobile`.
 
 ---
 
@@ -509,7 +522,7 @@ The child index is `stage * B + position` (`B` = the children of that stage), so
 
 **`verify`** — the only verification step (ADR §3), and it is **not** a delegated specialist: it runs after every child is terminal and prefers a model on a **different provider** than the workers (`pickCrossProviderModel`). Its answer is parsed for a `VERDICT: OK | ISSUES` line. It also sees the round's **proposed actions** and may flag suspicious ones with `FLAG: <digest>` — only digests the round actually holds count; flagged items are shown to the user but never decidable and never executed (§7.4).
 
-**`approve_actions`** (Phase 3B) — raises **one approval batch** for the round's proposals and parks once, or hands a decided batch's approved items to the tool round (§7.4). A round with nothing approved merges directly.
+**`approve_actions`** (Phase 3B) — raises **one approval batch** for the round's proposals (after the deterministic safeguards, §7.4) and parks once, or hands a decided batch's approved items to the tool round. A round with nothing approved merges directly. An **unattended** run (a routine fire) never raises a row and never parks: its proposals are recorded as `not_executed` on the run result (§7.4).
 
 **`merge`** — writes the parent result, states the **gaps** explicitly (which specialist produced nothing, which stage was skipped) and never invents a missing finding. It reports the round's approval outcome — executed / denied / skipped (expired) / flagged with counts. The root outcome is a server-side decision, not the model's:
 
@@ -651,6 +664,8 @@ apps/api/lib/agent/
   supervisor.ts       delegate / fan_out / verify / approve_actions / merge
   proposals.ts        the child's proposed actions (accept, dedupe, cap, store)
   approval-batch.ts   raise one batch, the card view, decide it atomically
+  batch-safeguards.ts the pre-card checks: schema + size, targets, provenance/duplicate flags
+  batch-sweep.ts      the one expiry sweep that resumes a fully-decided batch
   delegation.ts       the pure plan (stages, children, index, refusals)
   delegation-runtime.ts  stage-by-stage execution (waves, revisions, skips)
   delegation-outcome.ts  verification verdict → completion criteria → outcome
@@ -682,6 +697,8 @@ apps/api/lib/approval-digest.ts   canonical args digest (durable + chat)
 apps/api/lib/approval-gate.ts     the gate's decision rules (pure)
 apps/api/lib/approval-exec.ts     effect ledger + consume after the effect
 apps/api/app/api/approvals/batch/[batchId]/route.ts   the batch card GET + the only batch-decide POST
+apps/mobile/src/components/approval-batch-card.tsx    the batch card (presentational)
+apps/mobile/src/lib/approval-batch.ts                 the card's pure rules (the approve-all scope)
 apps/api/lib/work-tasks/          status writer + storage + the run→task sync
 apps/api/lib/models/{fallback,generate,registry,capability}.ts
 apps/api/app/api/agents/run/route.ts
@@ -707,7 +724,10 @@ apps/api/app/api/chat/...
 13. **The child's tools are the parent's tools, minus.** `effectiveTools(child ∩ parent ∩ brief)`; the gate refuses a call outside the ceiling, and a brief may only narrow.
 14. **A delegated child may not start background work.** `start_background_run` is forbidden to every run with a parent (the declaration is filtered out and the gate refuses a forced call).
 15. **The root outcome is server-owned.** `completed` / `awaiting_review` / `failed` come from the task's criteria and the verifier's verdict — never from the model's answer.
-16. **A child never opens an approval row; a batch is decided in one place.** A delegated child's sensitive call is a proposal (§7.4). The batch is raised once by `approve_actions` and decided only by `POST /api/approvals/batch/:batchId` (the single-item endpoint 409s its rows); the card renders the **exact stored args**, flagged items are never decidable, and execution runs only approved items through the same gate with consume-after-effect.
+16. **A child never opens an approval row; a batch is decided in one place.** A delegated child's sensitive call is a proposal (§7.4). The batch is raised once by `approve_actions` and decided only by `POST /api/approvals/batch/:batchId` (the single-item endpoint 409s its rows); the card renders the **exact stored args**, verifier-flagged items are never decidable, and execution runs only approved items through the same gate with consume-after-effect.
+17. **The safeguards are code, never a prompt.** Before a row is raised, `batch-safeguards.ts` validates the schema and the size, extracts the outbound targets and flags a target that is absent from the round's recorded research or shared with another proposal. The flag reason rides in the row's `reason` as a trailing `[flag:…]` marker; a row with **no** marker is the verifier's verdict (never decidable), a row **with** a marker is a deterministic flag (the user's per-item override, out of approve-all).
+18. **An unattended run never waits for a human.** A routine fire records its proposals as `not_executed` on the run result and finishes; it raises no row and never parks. Only an interactive run parks on a batch.
+19. **One sweep, never one per item.** The expiry sweep is a single cron that resumes a batch whose rows are all decided or expired; it must never touch a batch with a pending, unexpired item, and it must be idempotent.
 
 ---
 
