@@ -8,6 +8,8 @@ import { z } from "zod";
 import type { ProposedAction } from "@agent/shared";
 
 import { approvalInputDigest } from "@/lib/approval-digest";
+import type { ApprovalGateStore } from "@/lib/approval-gate";
+import { makeToolNodes } from "@/lib/agent/graph";
 import {
   MAX_PROPOSALS_PER_ROOT,
   acceptProposals,
@@ -35,6 +37,7 @@ const USER_TASK = "11111111-1111-4111-8111-111111111111";
 const ROOT_TASK = "22222222-2222-4222-8222-222222222222";
 const CHILD_RUN = "33333333-3333-4333-8333-333333333333";
 const OTHER_RUN = "44444444-4444-4444-8444-444444444444";
+const USER = "55555555-5555-4555-8555-555555555555";
 
 const API_ROOT = join(import.meta.dirname, "..", "..", "..");
 
@@ -398,6 +401,62 @@ describe("the approval mode of a run (ADR §7)", () => {
   });
 });
 
+describe("the child's gate round (step 7)", () => {
+  it("proposes the sensitive call, never parks, and opens no approval row", async () => {
+    // Every approval-store method throws: a delegated child holds **zero**
+    // approval rows (ADR §7). Reaching the end of this test is the proof —
+    // any read or write of a row fails it.
+    const store: ApprovalGateStore = {
+      findByDigest: async () => {
+        throw new Error("a child never reads an approval row");
+      },
+      findLegacy: async () => {
+        throw new Error("a child never reads an approval row");
+      },
+      create: async () => {
+        throw new Error("a child never opens an approval row");
+      },
+      expire: async () => {
+        throw new Error("a child never touches an approval row");
+      },
+    };
+
+    const { toolGateNode } = makeToolNodes({
+      runId: CHILD_RUN,
+      userId: USER,
+      nodeEvent: async () => {},
+      appendRunEvent: async () => {},
+      approvalMode: "deny",
+      workTaskId: USER_TASK,
+      gateStore: store,
+    });
+
+    // The node returning at all proves the run kept going: a park would
+    // throw before any of these assertions.
+    const out = await toolGateNode({
+      pendingCalls: [
+        {
+          id: "call-1",
+          name: "write_note",
+          args: { path: "inbox/draft.md", content: "hello" },
+        },
+        { id: "call-2", name: "web_search", args: { query: "market size" } },
+      ],
+      toolLog: [],
+    });
+
+    // The sensitive call became a proposal; the child continues its work.
+    assert.equal(out.proposedActions?.length, 1);
+    assert.equal(out.proposedActions?.[0].tool, "write_note");
+    assert.equal(out.proposedActions?.[0].child_task_id, USER_TASK);
+    assert.deepEqual(
+      out.pendingCalls?.map((call) => call.name),
+      ["web_search"],
+    );
+    assert.equal((out.toolLog ?? []).some((line) => /recorded as a proposal/.test(line)), true);
+  });
+});
+
 describe("where proposals live in the graph (source)", () => {
   it("the gate still parks a gate-mode run on an approval", () => {
     // The ordinary chat path is untouched: a solo run still parks.
@@ -416,6 +475,19 @@ describe("where proposals live in the graph (source)", () => {
     assert.ok(parkBranch > proposalCall, "the park path (gate mode) follows, untouched");
     // The proposal path itself never parks.
     assert.equal(graph.slice(denyBranch, parkBranch).includes("interrupt("), false);
+  });
+
+  it("the deny branch opens no approval row and writes no awaiting_approval (step 7)", () => {
+    const graph = source("lib/agent/graph.ts");
+    const denyBranch = graph.indexOf('if (approvalMode === "deny")');
+    const parkBranch = graph.indexOf("park on the FIRST one that needs a decision");
+    const denySlice = graph.slice(denyBranch, parkBranch);
+    // Zero child approval rows: the row is only opened on the gate path,
+    // which a deny-mode run never reaches — so the child's run can only
+    // end terminal, never `awaiting_approval`.
+    assert.equal(denySlice.includes("resolveApprovalForCall("), false);
+    assert.equal(denySlice.includes("inspectApprovalForCall("), false);
+    assert.equal(denySlice.includes('status: "awaiting_approval"'), false);
   });
 
   it("proposals are stored only on a run's success path", () => {
