@@ -41,8 +41,9 @@ export async function GET(
  * POST /api/approvals/batch/:batchId — decide the batch.
  *
  * Body: `{ decisions: [{ id, decision }] }` and/or `{ all: "approve" | "deny" }`,
- * plus `confirm: { count, distinctTargets }` which **approve-all requires**:
- * the server recomputes both numbers from the stored rows and rejects a
+ * plus `confirm: { count, distinctTargets }` which **approve-all requires**
+ * whenever it would approve something: the server recomputes both numbers
+ * from the stored rows (the unflagged items still waiting) and rejects a
  * mismatch, so the user can never approve more than the card showed.
  *
  * - **atomic**: the whole request is validated first; one unknown, foreign

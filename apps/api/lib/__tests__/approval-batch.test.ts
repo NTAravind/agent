@@ -296,6 +296,35 @@ describe("deciding a batch (step 4, plan)", () => {
     assert.ok(right.ok);
   });
 
+  it("counts only what approve-all will approve (decided rows are out)", () => {
+    const rows = [
+      row({ id: "row-1", status: "approved", args: { to: "a@example.com" } }),
+      row({ id: "row-2", args: { to: "b@example.com" } }),
+    ];
+
+    // The already-approved row is not in the set — the card counts the
+    // items it still offers to approve.
+    const wrong = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 2, distinctTargets: 2 } },
+    });
+    assert.equal(wrong.ok, false);
+    if (!wrong.ok) {
+      assert.match(wrong.message, /expected \{ count: 1, distinctTargets: 1 \}/);
+    }
+
+    const right = planBatchDecisions({
+      rows,
+      request: { all: "approve", confirm: { count: 1, distinctTargets: 1 } },
+    });
+    assert.ok(right.ok);
+    assert.deepEqual(
+      right.plan.writes.map((write) => [write.id, write.status]),
+      [["row-2", "approved"]],
+      "the decided row keeps its decision — it is never rewritten",
+    );
+  });
+
   it("mixes per-item approve and deny", () => {
     const rows = [row({ id: "row-1" }), row({ id: "row-2" })];
 

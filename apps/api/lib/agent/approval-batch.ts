@@ -572,6 +572,16 @@ export type BatchDecisionRequest = {
    * they carry. The server recomputes both from the stored rows and
    * rejects a mismatch, so "approve all" can never mean more (or less)
    * than the confirmation the user was shown.
+   *
+   * The numbers count what approve-all **will approve**: the unflagged
+   * rows still pending (a row already decided, or past its TTL, is not
+   * in the set). The card computes the same two numbers from the items
+   * it shows, so client and server cannot disagree about what the
+   * confirmation meant.
+   *
+   * The confirm is required only when approve-all would approve
+   * something: a request that would write nothing (a replay of an
+   * already-decided batch) has nothing to confirm and stays idempotent.
    */
   confirm?: { count: number; distinctTargets: number };
 };
@@ -609,8 +619,11 @@ const DECISIONS = new Set<string>(["approve", "deny"]);
  *   *is* decidable item by item — approving one is the user's override —
  *   but `all: "approve"` never includes it;
  * - **`all: "approve"` requires `confirm`** — the restated item count and
- *   distinct-target count of the card's unflagged items; a missing or
- *   mismatched confirm rejects the request (step 3);
+ *   distinct-target count of the card's unflagged items *still pending*
+ *   (what approve-all will approve); a missing or mismatched confirm
+ *   rejects the request (step 3). A request that would approve nothing
+ *   (a replay of an already-decided batch) has nothing to confirm and
+ *   stays idempotent;
  * - an item **past its 24 h TTL plans as `expired`** (a denial) — approving
  *   too late never approves;
  * - an item that **already has a decision is left alone** (idempotent
@@ -641,7 +654,19 @@ export function planBatchDecisions(input: {
   }
 
   if (all === "approve") {
-    if (
+    // The confirm describes what approve-all will approve: the unflagged
+    // rows still pending. A row already decided (or past its TTL) is not
+    // in the set — the card counts the same rows from what it shows.
+    const unflagged = rows.filter(
+      (row) =>
+        !(row.flagged ?? false) &&
+        effectiveBatchItemStatus(row, now) === "pending",
+    );
+    if (unflagged.length === 0) {
+      // Nothing would be approved: this is a replay of a request that
+      // already decided the batch. There is nothing to confirm, and the
+      // request stays idempotent (the same statuses, no second resume).
+    } else if (
       !confirm ||
       typeof confirm.count !== "number" ||
       !Number.isInteger(confirm.count) ||
@@ -656,22 +681,22 @@ export function planBatchDecisions(input: {
         code: "bad_request",
         message: "Approving all unflagged items requires confirm: { count, distinctTargets }.",
       };
-    }
-    const unflagged = rows.filter((row) => !(row.flagged ?? false));
-    const expected = {
-      count: unflagged.length,
-      distinctTargets: distinctTargetCount(unflagged),
-    };
-    if (
-      confirm.count !== expected.count ||
-      confirm.distinctTargets !== expected.distinctTargets
-    ) {
-      return {
-        ok: false,
-        status: 400,
-        code: "bad_request",
-        message: `confirm does not match this batch: expected { count: ${expected.count}, distinctTargets: ${expected.distinctTargets} }.`,
+    } else {
+      const expected = {
+        count: unflagged.length,
+        distinctTargets: distinctTargetCount(unflagged),
       };
+      if (
+        confirm.count !== expected.count ||
+        confirm.distinctTargets !== expected.distinctTargets
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "bad_request",
+          message: `confirm does not match this batch: expected { count: ${expected.count}, distinctTargets: ${expected.distinctTargets} }.`,
+        };
+      }
     }
   }
 

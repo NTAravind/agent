@@ -79,6 +79,9 @@ export async function notifyBatchApproval(input: {
           type: "approval-batch",
           batchId: input.batchId,
           runId: input.runId,
+          // The app opens the run screen on a tap — the batch card lives
+          // there, next to the run's timeline.
+          url: `/run?id=${input.runId}`,
         },
       },
     ]);
