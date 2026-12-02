@@ -419,7 +419,7 @@ sequenceDiagram
   end
 ```
 
-Source of truth is the **row**, not `Command`’s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, some routine fires) auto-denies without parking.
+Source of truth is the **row**, not `Command`’s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, some routine fires) never opens a row: a sensitive call is recorded as a **proposal** instead of parking (§7.4). Unattended runs that *do* raise a batch still park today — `not_executed` without parking is Q3, not built.
 
 Sensitive set (`apps/api/lib/approvals.ts`): `write_note`, `delete_task`, `delete_event`, `delete_routine`. Conditional: `update_task` / `update_event` if the row is user-created or unverifiable.
 
@@ -458,6 +458,29 @@ Signature proves **what**; the grant proves **where and once**.
 - The user's cancellation cancels the task of the run **and of its children**; a resume reconciles the task before the run continues (`reconcileTaskOnResume`).
 - A run without a task is untouched by the sync.
 
+### 7.4 Batch approvals for a delegated round (Phase 3B)
+
+A delegated child **never opens an approval row** (§7.1's `deny` mode): its sensitive call becomes a `proposed_action` — `{tool, args, args_digest, rationale, child_task_id, child_run_id}` — stored on the child's `work_task.result.proposed_actions` **only when the attempt succeeds** (`lib/agent/proposals.ts`). A proposal outside the child's stored ceiling or failing the tool schema is rejected with a run event instead. Proposals dedupe by `(tool, args_digest)` and cap at **25 per root task**.
+
+The supervisor's **`approve_actions` node** (after `verify`, before `merge`) turns the round's proposals into **one approval batch** (`lib/agent/approval-batch.ts`):
+
+```mermaid
+flowchart LR
+  V[verify] --> A[approve_actions]
+  A -->|decided, approved items| G[tool_gate] --> X[tool_exec] --> M[merge]
+  A -->|nothing approved| M
+  A -->|undecided| P["park once (interrupt)"]
+```
+
+- **One row per proposal, one shared `batch_id`** (`0028`), a **single park** and **one push** for the whole batch — never one card per child. Rows outside a batch keep `batch_id NULL` and behave exactly as before.
+- **`verify` sees the proposals** in its prompt and may answer with `FLAG: <digest>` lines; only digests the round actually holds are accepted (`parseFlaggedDigests`). Flagged rows are stored `flagged = true` (`0029`): **shown on the card, never decidable, never executed**.
+- **`GET /api/approvals/batch/:batchId`** returns each item's **exact stored args** (never re-derived from model output), rationale and status, with `items` (decidable) split from `flagged`.
+- **`POST /api/approvals/batch/:batchId`** decides per item (`approve`/`deny`) and/or `all`: validated atomically (one unknown/foreign/flagged id rejects the whole request and writes nothing), owner-scoped (404), an item past its **24 h TTL** is stored `expired` (approving too late never approves), an already-decided item keeps its decision (idempotent replay), and the run resumes (`approval/decided`) **only when this request closed the batch**. This is the **only** path that decides a batch item — the single-item endpoint answers 409.
+- On resume the approved items become the tool round's `pendingCalls` **in proposal order with the exact stored args**, and run through the **same `tool_gate` → `tool_exec`** as any other run: ceiling + forbidden tools checked first, `K` + consume-after-effect (§8), one execution per `args_digest`. Denied, expired and flagged items are skipped.
+- Merge reports the round: `executed / denied / skipped (expired) / flagged` counts, in the `node_end` payload and as a line in the merge prompt.
+
+**Not built (Q3):** an unattended (`deny`/`queue`) run never parks and records `not_executed` — today `approve_actions` parks any run that raised an undecided batch.
+
 ---
 
 ## 8. Supervisor graph
@@ -465,7 +488,7 @@ Signature proves **what**; the grant proves **where and once**.
 File: `apps/api/lib/agent/supervisor.ts`.
 
 ```
-START → delegate → fan_out → verify → merge → END
+START → delegate → fan_out → verify → approve_actions → (tool_gate → tool_exec) → merge → END
 ```
 
 The supervisor is the **only** delegation engine (ADR §1): delegation = creating a child `work_tasks` row + a child run, and it happens only in `delegate` / `fan_out`. The group graph hands off between members; the agent graph never delegates. A unit test reads the sources and fails if a second delegation path appears.
@@ -482,11 +505,13 @@ The supervisor is the **only** delegation engine (ADR §1): delegation = creatin
 | `agent_runs.work_task_id` | the child's own task |
 | `agent_runs.parent_run_id` | the lead run |
 
-The child index is `stage * B + position` (`B` = the children of that stage), so a retry **reuses** the child that already exists instead of duplicating it. A child runs with `approvalMode: "deny"` (it never parks on a human) and with the **delegation ceiling** of its brief — the gate refuses anything outside it. A revision is a **new run on the same task** (`failed → running` through the writer) until the revision budget (2) is spent; then the child is `failed`. A stage whose prerequisite did not succeed is `skipped`. A paused child pauses the lead at `fan_out` (the node is **not** checkpointed, so the resume picks every child up where it stopped).
+The child index is `stage * B + position` (`B` = the children of that stage), so a retry **reuses** the child that already exists instead of duplicating it. A child runs with `approvalMode: "deny"` (it never parks on a human — a sensitive call becomes a **proposal**, §7.4) and with the **delegation ceiling** of its brief — the gate refuses anything outside it. A revision is a **new run on the same task** (`failed → running` through the writer) until the revision budget (2) is spent; then the child is `failed`. A stage whose prerequisite did not succeed is `skipped`. A paused child pauses the lead at `fan_out` (the node is **not** checkpointed, so the resume picks every child up where it stopped).
 
-**`verify`** — the only verification step (ADR §3), and it is **not** a delegated specialist: it runs after every child is terminal and prefers a model on a **different provider** than the workers (`pickCrossProviderModel`). Its answer is parsed for a `VERDICT: OK | ISSUES` line.
+**`verify`** — the only verification step (ADR §3), and it is **not** a delegated specialist: it runs after every child is terminal and prefers a model on a **different provider** than the workers (`pickCrossProviderModel`). Its answer is parsed for a `VERDICT: OK | ISSUES` line. It also sees the round's **proposed actions** and may flag suspicious ones with `FLAG: <digest>` — only digests the round actually holds count; flagged items are shown to the user but never decidable and never executed (§7.4).
 
-**`merge`** — writes the parent result, states the **gaps** explicitly (which specialist produced nothing, which stage was skipped) and never invents a missing finding. The root outcome is a server-side decision, not the model's:
+**`approve_actions`** (Phase 3B) — raises **one approval batch** for the round's proposals and parks once, or hands a decided batch's approved items to the tool round (§7.4). A round with nothing approved merges directly.
+
+**`merge`** — writes the parent result, states the **gaps** explicitly (which specialist produced nothing, which stage was skipped) and never invents a missing finding. It reports the round's approval outcome — executed / denied / skipped (expired) / flagged with counts. The root outcome is a server-side decision, not the model's:
 
 | Outcome | When |
 |---|---|
@@ -623,7 +648,9 @@ apps/api/lib/agent/
   dispatch.ts         pure graph picker
   graph.ts            single-agent StateGraph
   state.ts            AgentState annotations + caps
-  supervisor.ts       delegate / fan_out / verify / merge
+  supervisor.ts       delegate / fan_out / verify / approve_actions / merge
+  proposals.ts        the child's proposed actions (accept, dedupe, cap, store)
+  approval-batch.ts   raise one batch, the card view, decide it atomically
   delegation.ts       the pure plan (stages, children, index, refusals)
   delegation-runtime.ts  stage-by-stage execution (waves, revisions, skips)
   delegation-outcome.ts  verification verdict → completion criteria → outcome
@@ -654,6 +681,7 @@ apps/api/lib/approvals.ts
 apps/api/lib/approval-digest.ts   canonical args digest (durable + chat)
 apps/api/lib/approval-gate.ts     the gate's decision rules (pure)
 apps/api/lib/approval-exec.ts     effect ledger + consume after the effect
+apps/api/app/api/approvals/batch/[batchId]/route.ts   the batch card GET + the only batch-decide POST
 apps/api/lib/work-tasks/          status writer + storage + the run→task sync
 apps/api/lib/models/{fallback,generate,registry,capability}.ts
 apps/api/app/api/agents/run/route.ts
@@ -679,6 +707,7 @@ apps/api/app/api/chat/...
 13. **The child's tools are the parent's tools, minus.** `effectiveTools(child ∩ parent ∩ brief)`; the gate refuses a call outside the ceiling, and a brief may only narrow.
 14. **A delegated child may not start background work.** `start_background_run` is forbidden to every run with a parent (the declaration is filtered out and the gate refuses a forced call).
 15. **The root outcome is server-owned.** `completed` / `awaiting_review` / `failed` come from the task's criteria and the verifier's verdict — never from the model's answer.
+16. **A child never opens an approval row; a batch is decided in one place.** A delegated child's sensitive call is a proposal (§7.4). The batch is raised once by `approve_actions` and decided only by `POST /api/approvals/batch/:batchId` (the single-item endpoint 409s its rows); the card renders the **exact stored args**, flagged items are never decidable, and execution runs only approved items through the same gate with consume-after-effect.
 
 ---
 
