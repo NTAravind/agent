@@ -61,6 +61,30 @@ export function parseVerification(text: string): {
 }
 
 /**
+ * The proposal digests the verifier flagged (Phase 3B, step 6).
+ *
+ * The verifier may output one `FLAG: <digest>` line per proposal whose
+ * arguments look unsafe — prompt-injected content, an action the goal never
+ * asked for. The model only *suggests*: a digest counts only when it is one
+ * of the digests we actually hold (`known`), so invented or malformed hex
+ * can never reach the batch, and duplicates collapse to one entry.
+ */
+export function parseFlaggedDigests(
+  text: string,
+  known: ReadonlySet<string>,
+): string[] {
+  const flagged: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(/FLAG:\s*([0-9a-f]{64})/gi)) {
+    const digest = match[1].toLowerCase();
+    if (!known.has(digest) || seen.has(digest)) continue;
+    seen.add(digest);
+    flagged.push(digest);
+  }
+  return flagged;
+}
+
+/**
  * Evaluates the task's completion criteria against what happened.
  *
  * The criteria are the task's own (`work_tasks.completion_criteria`), written

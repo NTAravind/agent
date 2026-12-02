@@ -141,6 +141,29 @@ export function summarizeBatch(
 }
 
 /**
+ * What merge reports about the round's decisions (Phase 3B, step 6): how
+ * many approved items the parent executed through the shared tool round,
+ * how many the human denied, how many were skipped (past their 24 h TTL,
+ * so never decidable in time), and how many verify flagged out of the card.
+ *
+ * A flagged row can never be approved — the decision endpoint refuses it —
+ * so on a decided batch the four buckets partition the items. Returns
+ * `null` when the round raised no batch: merge then reports nothing.
+ */
+export function roundDecisionReport(
+  items: readonly BatchItem[],
+): { executed: number; denied: number; skipped: number; flagged: number } | null {
+  if (items.length === 0) return null;
+  const live = items.filter((item) => !item.flagged);
+  return {
+    executed: live.filter((item) => item.status === "approved").length,
+    denied: live.filter((item) => item.status === "denied").length,
+    skipped: live.filter((item) => item.status === "expired").length,
+    flagged: items.length - live.length,
+  };
+}
+
+/**
  * The approved batch items as the tool round's pending calls (Phase 3B,
  * ADR §7.4): **proposal order**, the **exact stored args** — so the digest
  * the gate resolves is the digest the human approved — and the approval id

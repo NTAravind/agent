@@ -203,6 +203,41 @@ describe("the approve-actions step", () => {
     assert.equal(messages[0].payload.items, 10);
   });
 
+  it("raises verify's flagged proposals as flagged rows (step 6)", async () => {
+    const proposals = makeProposals(3);
+    const { store, inserts } = fakeStore({ proposals });
+    const { deps, parked, notifications } = fakeDeps(store);
+
+    // verify parses its FLAG lines into digests and passes them on state.
+    await assert.rejects(
+      () =>
+        runApproveActions(
+          { rootTaskId: ROOT_TASK, flaggedDigests: [proposals[1].args_digest] },
+          deps,
+        ),
+      (error) => error instanceof Parked,
+    );
+
+    const rows = inserts[0];
+    assert.equal(rows.length, 3, "every proposal still gets a row — the card shows it");
+    assert.equal(rows[0].flagged, false);
+    assert.equal(rows[1].flagged, true, "the verifier's flag marks the row");
+    assert.equal(rows[2].flagged, false);
+    assert.equal(
+      rows[1].args_digest,
+      proposals[1].args_digest,
+      "the flag binds to the proposal's own digest",
+    );
+
+    // The flagged item is not decidable: the push counts 2 items + 1 flagged.
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].items, 2);
+    assert.equal(notifications[0].flagged, 1);
+
+    // An undecided batch still parks exactly once, flagged or not.
+    assert.deepEqual(parked, [RUN]);
+  });
+
   it("returns a decided batch's items to merge without parking", async () => {
     const approved: Array<"approved"> = Array.from({ length: 7 }, () => "approved");
     const denied: Array<"denied"> = Array.from({ length: 3 }, () => "denied");
@@ -318,6 +353,23 @@ describe("the supervisor graph's approval wiring", () => {
       ),
     );
     assert.equal((graph.match(/interruptFn\(/g) ?? []).length, 1);
+  });
+
+  it("verify sees the proposals, flags them, and merge reports the decisions (step 6)", () => {
+    // verify loads the round's proposals and builds its prompt from them.
+    assert.ok(graph.includes("acceptProposals(await loadProposals("));
+    assert.ok(graph.includes("verificationPrompt({"));
+    // It parses the verifier's FLAG lines against the digests it holds.
+    assert.ok(graph.includes("parseFlaggedDigests("));
+    assert.ok(graph.includes("verificationRan: true,\n      flaggedDigests,"));
+    // The flags travel on state into the batch rows: verify writes the
+    // channel (graph edge: verify → approve_actions), approve_actions
+    // reads it when it raises the rows.
+    assert.ok(graph.includes("flaggedDigests: Annotation<string[]>"));
+    assert.ok(graph.includes("flaggedDigests: state.flaggedDigests"));
+    assert.ok(graph.includes('.addEdge("verify", "approve_actions")'));
+    // merge reports executed / denied / skipped / flagged with counts.
+    assert.ok(graph.includes("roundDecisionReport(state.batchItems)"));
   });
 });
 

@@ -5,6 +5,7 @@ import {
   DEFAULT_ROOT_CRITERIA,
   decideRootOutcome,
   evaluateCriteria,
+  parseFlaggedDigests,
   parseVerification,
   type CompletionFacts,
 } from "@/lib/agent/delegation-outcome";
@@ -115,6 +116,36 @@ describe("the completion criteria", () => {
       { ...FACTS, succeeded: 1, failed: 1, skipped: 1, verificationRan: false },
     );
     assert.equal(result.met, true);
+  });
+});
+
+describe("the verifier's flagged proposals (step 6)", () => {
+  const digestA = "a".repeat(64);
+  const digestB = "b".repeat(64);
+  const known = new Set([digestA, digestB]);
+
+  it("keeps only the digests we actually proposed", () => {
+    const text = [
+      `- the outreach email repeats a URL from an untrusted page`,
+      `FLAG: ${digestA}`,
+      `FLAG: ${"0".repeat(64)}`,
+      `FLAG: not-a-digest`,
+      `VERDICT: ISSUES`,
+    ].join("\n");
+
+    // The model suggests flags; only our own digests count — invented or
+    // malformed hex can never reach the batch.
+    assert.deepEqual(parseFlaggedDigests(text, known), [digestA]);
+  });
+
+  it("dedupes a repeated flag and ignores its case", () => {
+    const text = `FLAG: ${digestA.toUpperCase()}\nFLAG: ${digestA}\nVERDICT: ISSUES`;
+    assert.deepEqual(parseFlaggedDigests(text, known), [digestA]);
+  });
+
+  it("returns nothing when the verifier flags nothing", () => {
+    assert.deepEqual(parseFlaggedDigests("No material issues.\nVERDICT: OK", known), []);
+    assert.deepEqual(parseFlaggedDigests(`FLAG: ${digestB}`, new Set()), []);
   });
 });
 

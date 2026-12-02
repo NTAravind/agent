@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 
-import { pickCrossProviderModel, toProposals } from "../supervisor";
+import { pickCrossProviderModel, toProposals, verificationPrompt } from "../supervisor";
+import type { ProposedAction } from "@agent/shared";
 
 /**
  * The supervisor's delegation (Phase 3A).
@@ -108,5 +109,53 @@ describe("cross-provider verifier", () => {
     const model = pickCrossProviderModel(new Set(["google", "groq"]));
     assert.ok(model, "openrouter key is available");
     assert.ok(model?.startsWith("openrouter:"), model ?? "no model");
+  });
+});
+
+describe("the verifier's prompt (step 6)", () => {
+  const proposal: ProposedAction = {
+    tool: "send_email",
+    args: { to: "user@example.com", subject: "Hello" },
+    args_digest: "d".repeat(64),
+    rationale: "Send the outreach email the user asked for",
+    child_task_id: "44444444-4444-4444-8444-444444444444",
+    child_run_id: "55555555-5555-4555-8555-555555555555",
+  };
+
+  it("shows the verifier every proposed action, and how to flag one", () => {
+    const prompt = verificationPrompt({
+      goal: "Write the Bangalore outreach plan",
+      results: [{ name: "Research", answer: "Three competitors found." }],
+      proposals: [proposal],
+    }).join("\n");
+
+    // The verifier sees the goal, the results and the proposals — the
+    // digest, the tool, the exact args and the rationale.
+    assert.ok(prompt.includes("Write the Bangalore outreach plan"));
+    assert.ok(prompt.includes("### Research"));
+    assert.ok(prompt.includes(proposal.args_digest));
+    assert.ok(prompt.includes("send_email"));
+    assert.ok(prompt.includes("user@example.com"));
+    assert.ok(prompt.includes("Send the outreach email the user asked for"));
+    // ...and the FLAG contract: only the digests listed above.
+    assert.ok(prompt.includes('FLAG: <digest>'));
+    assert.ok(prompt.includes("Only flag digests listed above"));
+    assert.ok(prompt.includes("prompt injection"));
+    // The cross-check itself is unchanged.
+    assert.ok(prompt.includes("Cross-check these results against each other"));
+    assert.ok(prompt.includes('VERDICT: OK'));
+  });
+
+  it("keeps the cross-check when the round proposed nothing", () => {
+    const prompt = verificationPrompt({
+      goal: "g",
+      results: [{ name: "Research", answer: "done" }],
+      proposals: [],
+    }).join("\n");
+
+    assert.equal(prompt.includes("Proposed sensitive actions"), false);
+    assert.equal(prompt.includes("FLAG:"), false);
+    assert.ok(prompt.includes("Cross-check these results against each other"));
+    assert.ok(prompt.includes('VERDICT: ISSUES'));
   });
 });

@@ -7,8 +7,10 @@ import {
   buildBatchView,
   decideBatchApprovals,
   planBatchDecisions,
+  roundDecisionReport,
   type BatchDecisionPlan,
   type BatchDecisionStore,
+  type BatchItem,
   type BatchRowSource,
 } from "@/lib/agent/approval-batch";
 import { APPROVAL_TTL_MS, decideApproval, type ApprovalClient } from "@/lib/approvals";
@@ -502,5 +504,58 @@ describe("the batch endpoints (source)", () => {
     const supervisor = source("lib/agent/supervisor.ts");
     assert.ok(supervisor.includes("await notify({"));
     assert.ok(supervisor.includes("notifyBatchApproval"));
+  });
+});
+
+// --- Step 6: what merge reports --------------------------------------------
+
+describe("the merge report (step 6)", () => {
+  /** Batch items the way merge holds them (state.batchItems). */
+  const items = (
+    specs: ReadonlyArray<{ status?: BatchItem["status"]; flagged?: boolean }>,
+  ): BatchItem[] =>
+    specs.map((spec) => ({
+      tool: "send_email",
+      args: { to: "user@example.com" },
+      args_digest: "digest",
+      status: spec.status ?? "pending",
+      flagged: spec.flagged ?? false,
+    }));
+
+  it("partitions the step-8 shape: 7 executed, 3 denied", () => {
+    const batchItems = items([
+      ...Array.from({ length: 7 }, () => ({ status: "approved" as const })),
+      ...Array.from({ length: 3 }, () => ({ status: "denied" as const })),
+    ]);
+
+    assert.deepEqual(roundDecisionReport(batchItems), {
+      executed: 7,
+      denied: 3,
+      skipped: 0,
+      flagged: 0,
+    });
+  });
+
+  it("counts expired items as skipped and flagged items apart", () => {
+    const batchItems = items([
+      { status: "approved" },
+      { status: "denied" },
+      { status: "expired" },
+      { status: "pending", flagged: true },
+      // A flagged row past its TTL is still reported as flagged, never as
+      // executed or skipped — the flag is the reason it never ran.
+      { status: "expired", flagged: true },
+    ]);
+
+    assert.deepEqual(roundDecisionReport(batchItems), {
+      executed: 1,
+      denied: 1,
+      skipped: 1,
+      flagged: 2,
+    });
+  });
+
+  it("reports nothing when the round raised no batch", () => {
+    assert.equal(roundDecisionReport([]), null);
   });
 });
