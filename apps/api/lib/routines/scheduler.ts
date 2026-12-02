@@ -29,8 +29,10 @@ import { supabaseAdmin } from "@/lib/supabase/server";
  *   in the thread.
  */
 
-/** Run statuses that mean "still going". */
-const LIVE_RUN_STATUSES = ["queued", "running", "awaiting_approval"];
+/** Run statuses that mean "still going" — a routine skips an occurrence
+ * while one of its runs is in one of these. A finished run (`succeeded`,
+ * `failed`, `cancelled`) is not live, so it never blocks the next fire. */
+export const LIVE_RUN_STATUSES = ["queued", "running", "awaiting_approval"];
 
 /** How many consecutive failures auto-pause a routine. */
 export const MAX_CONSECUTIVE_FAILURES = 3;
@@ -261,9 +263,14 @@ function nextOccurrence(routine: Routine, scheduledFor: string): string | null {
   return computeNextRuns(routine.schedule, routine.tz, new Date(scheduledFor), 1)[0] ?? null;
 }
 
-/** True when a run for this routine is still queued, running or parked. */
-async function hasLiveRun(routineId: string): Promise<boolean> {
-  const { data } = await supabaseAdmin()
+/** True when a run for this routine is still queued, running or parked.
+ * The client is injectable for tests; the query itself (status IN live
+ * statuses) is what decides — a finished run never comes back as live. */
+export async function hasLiveRun(
+  routineId: string,
+  client: ReturnType<typeof supabaseAdmin> = supabaseAdmin(),
+): Promise<boolean> {
+  const { data } = await client
     .from("agent_runs")
     .select("id")
     .eq("routine_id", routineId)

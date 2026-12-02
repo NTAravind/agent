@@ -21,6 +21,7 @@ import {
   approvedCallsOf,
   raiseApprovalBatch,
   roundDecisionReport,
+  supabaseApprovalBatchStore,
   type ApprovalBatchStore,
   type BatchItem,
 } from "@/lib/agent/approval-batch";
@@ -187,6 +188,15 @@ const SupervisorGraphState = Annotation.Root({
     default: () => [],
   }),
   /**
+   * An unattended (routine-fired) round's proposals (follow-up step 1):
+   * recorded in the run result as `not_executed` instead of becoming an
+   * approval batch — no rows, no park. Interactive runs never set it.
+   */
+  notExecuted: Annotation<ProposedAction[]>({
+    reducer: (_prev, next) => next ?? _prev,
+    default: () => [],
+  }),
+  /**
    * The approved batch items awaiting the shared tool round (Phase 3B,
    * ADR §7.4): `approve_actions` fills it from the decided rows, the gate
    * narrows it to what may run, the executor empties it. Same channel the
@@ -303,6 +313,13 @@ type SupervisorDeps = {
    * default: the root's stored proposals from Supabase.
    */
   loadProposals?: (rootTaskId: string) => Promise<ProposedAction[]>;
+  /**
+   * The run was fired by a routine (step 1 of the follow-up): it is
+   * unattended, so `approve_actions` records the round's proposals as
+   * `not_executed` and never raises rows, never parks, never pushes.
+   * Derived from the run row's `routine_id` — interactive runs are null.
+   */
+  unattended?: boolean;
 };
 
 function answerOf(result: unknown): string {
@@ -352,6 +369,12 @@ export type ApproveActionsDeps = {
     items: number;
     flagged?: number;
   }) => Promise<void>;
+  /**
+   * The run was fired by a routine (follow-up step 1): never raise rows,
+   * never park — record the proposals as `not_executed` on the run result
+   * and let the round finish normally. Default: false (interactive).
+   */
+  unattended?: boolean;
 };
 
 /**
@@ -370,6 +393,13 @@ export type ApproveActionsDeps = {
  * `flaggedDigests` is verify's verdict (step 6): those rows are still
  * raised (the card shows them) but flagged — never decidable, never
  * executed.
+ *
+ * **Unattended runs (follow-up step 1):** a routine-fired run
+ * (`deps.unattended`) never raises rows and never parks — its proposals are
+ * recorded as `not_executed` on the run result and the round finishes
+ * normally. A batch that already exists on such a run (raised before this
+ * rule applied) still follows the decided/park rules below, so a legacy
+ * parked run resumes exactly as it used to.
  */
 export async function runApproveActions(
   state: { rootTaskId: string | null; flaggedDigests?: string[] },
@@ -385,6 +415,36 @@ export async function runApproveActions(
   if (!state.rootTaskId) {
     await nodeEvent("approve_actions", "node_end", { skipped: "no root task" });
     return {};
+  }
+
+  if (deps.unattended) {
+    const store = deps.store ?? supabaseApprovalBatchStore;
+    const existing = await store.findRunBatch(runId);
+    if (existing.length === 0) {
+      const { accepted } = acceptProposals(
+        await store.loadScopeProposals(state.rootTaskId),
+      );
+      if (accepted.length === 0) {
+        await nodeEvent("approve_actions", "node_end", { skipped: "no proposals" });
+        return {};
+      }
+      // Nothing is raised, nothing parks: the proposals live on the run
+      // result (`not_executed`) and in this event, so the user can still
+      // find them. Executing them later is Q3 — not built.
+      await appendRunEvent(runId, "message", {
+        node: "approve_actions",
+        message: "unattended round — proposals recorded as not_executed",
+        notExecuted: accepted.length,
+        digests: accepted.map((proposal) => proposal.args_digest),
+      });
+      await nodeEvent("approve_actions", "node_end", {
+        unattended: true,
+        notExecuted: accepted.length,
+      });
+      return { notExecuted: accepted };
+    }
+    // A batch already exists (a legacy parked routine run): fall through to
+    // the normal rules so its resume honours whatever the human decided.
   }
 
   for (;;) {
@@ -501,6 +561,18 @@ export function verificationPrompt(input: {
     `End with a line "VERDICT: OK" when there is nothing material to correct, or "VERDICT: ISSUES" when there is.`,
   );
   return lines;
+}
+
+/**
+ * The merge line for an unattended round's proposals (follow-up step 1):
+ * the model is told exactly what to report — proposed, not executed, needs
+ * approval — and where the details live (the run result's `not_executed`).
+ */
+export function notExecutedLine(count: number): string {
+  return (
+    `Sensitive actions proposed but NOT executed: ${count}. This run was fired by a routine (unattended): nothing was raised for approval and nothing ran. ` +
+    `They are recorded in the run result as not_executed. Report them in your answer as "not executed, needs approval".`
+  );
 }
 
 function buildSupervisorGraph(deps: SupervisorDeps) {
@@ -970,12 +1042,19 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
 
   /**
    * Raises the round's batch approval and parks until it is decided —
-   * see `runApproveActions` (Phase 3B, ADR §7).
+   * see `runApproveActions` (Phase 3B, ADR §7). An unattended (routine)
+   * run records `not_executed` instead of raising anything (step 1).
    */
   const approveActionsNode = async (
     state: SupervisorStateType,
   ): Promise<Partial<SupervisorStateType>> =>
-    runApproveActions(state, { runId, userId, nodeEvent, appendRunEvent });
+    runApproveActions(state, {
+      runId,
+      userId,
+      nodeEvent,
+      appendRunEvent,
+      ...(deps.unattended ? { unattended: true } : {}),
+    });
 
   /** Merges the specialist results, applying the cross-check corrections. */
   const mergeNode = async (
@@ -996,6 +1075,9 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
       await nodeEvent("merge", "node_end", {
         failed: true,
         ...(decisions ? decisions : {}),
+        ...(state.notExecuted.length > 0
+          ? { notExecuted: state.notExecuted.length }
+          : {}),
       });
       await writeRootOutcome(runId, state.rootTaskId, "failed");
       return { result: "", outcome: "failed" };
@@ -1027,6 +1109,9 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         ``,
         `Sensitive actions proposed this round: ${decisions.executed} executed, ${decisions.denied} denied, ${decisions.skipped} skipped (expired), ${decisions.flagged} flagged by the verifier and not executed.`,
       );
+    }
+    if (state.notExecuted.length > 0) {
+      lines.push(``, notExecutedLine(state.notExecuted.length));
     }
     lines.push(
       ``,
@@ -1066,6 +1151,9 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
       outcome,
       ...(criteria.reasons.length > 0 ? { unmet: criteria.reasons } : {}),
       ...(decisions ? decisions : {}),
+      ...(state.notExecuted.length > 0
+        ? { notExecuted: state.notExecuted.length }
+        : {}),
     });
     await writeRootOutcome(runId, state.rootTaskId, outcome);
     return { result: text, finalModel: modelId, outcome };
@@ -1201,6 +1289,10 @@ async function runSupervisorInternal(
   const context = await loadRunContext(runId);
   const ownerAgentId = context?.agent_id ?? null;
   const threadId = context?.thread_id ?? null;
+  // A routine-fired run is unattended (follow-up step 1): it must never
+  // park on a batch — `approve_actions` records `not_executed` instead.
+  // Interactive runs have no routine_id and keep the parking behaviour.
+  const unattended = Boolean(context?.routine_id);
 
   // The pool is the roster (ADR §5); an empty roster keeps the legacy open
   // pool (Q19).
@@ -1228,6 +1320,7 @@ async function runSupervisorInternal(
     threadId,
     preferredModel: input.preferredModel,
     usage,
+    unattended,
     ...leadPolicy,
   }).compile({ checkpointer });
 
@@ -1275,6 +1368,22 @@ async function runSupervisorInternal(
 }
 
 /**
+ * The run row's `result` payload for a finished supervisor run: the answer
+ * always, plus an unattended round's proposals as `not_executed`
+ * (follow-up step 1) — the durable place the user finds what was proposed
+ * and deliberately not run (Q3 owns executing it later).
+ */
+export function runResultPayload(state: {
+  result: string;
+  notExecuted?: readonly ProposedAction[];
+}): { answer: string; not_executed?: ProposedAction[] } {
+  const notExecuted = state.notExecuted ?? [];
+  return notExecuted.length > 0
+    ? { answer: state.result, not_executed: notExecuted.map((proposal) => ({ ...proposal })) }
+    : { answer: state.result };
+}
+
+/**
  * Shared tail: persists a finished supervisor run — the answer first (the
  * transcript step reads it from the run row), or the failure. Used by both
  * the first invoke and the approval-decision resume (Phase 3B).
@@ -1291,7 +1400,7 @@ async function completeSupervisorRun(
     // transcript step would have nothing to publish.
     await updateRunStrict(runId, {
       status: "succeeded",
-      result: { answer: finalState.result },
+      result: runResultPayload(finalState),
       model: finalState.finalModel,
       tokens_used: usage.total(),
       finished_at: new Date().toISOString(),

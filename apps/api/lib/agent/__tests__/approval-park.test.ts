@@ -347,11 +347,10 @@ describe("the supervisor graph's approval wiring", () => {
   });
 
   it("runs the tested step, with one interrupt call site for the whole batch", () => {
-    assert.ok(
-      graph.includes(
-        "runApproveActions(state, { runId, userId, nodeEvent, appendRunEvent })",
-      ),
-    );
+    // The node forwards the run's unattended flag (follow-up step 1); the
+    // step itself stays the only place a batch park can originate.
+    assert.ok(graph.includes("runApproveActions(state, {"));
+    assert.ok(graph.includes("...(deps.unattended ? { unattended: true } : {})"));
     assert.equal((graph.match(/interruptFn\(/g) ?? []).length, 1);
   });
 
