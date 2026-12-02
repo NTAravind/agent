@@ -1,6 +1,7 @@
 import { step } from "inngest";
 
 import { resumeAfterApproval, executeRun, resumeExecution } from "@/lib/agent/execute";
+import { runApprovalSweep } from "@/lib/agent/batch-sweep";
 import { persistRunTranscript } from "@/lib/agent/run-persistence";
 import { postTaskCompleteCard } from "@/lib/agent/task-complete";
 import { notifyFailedRun, notifyRunOutcome } from "@/lib/agent/notifications";
@@ -446,6 +447,30 @@ export const routineTickFunction = inngest.createFunction(
   },
 );
 
+/**
+ * The batch expiry sweep (follow-up step 2). One cron for every batch —
+ * never one per item: a batch nobody decided within its 24 h TTL closes
+ * (expired = denied) and its parked parent resumes through the ordinary
+ * `approval/decided` path, so a forgotten card can never park a run forever.
+ * Idempotent: the run claim lets exactly one tick (or one human decision)
+ * resume a given run.
+ */
+export const approvalSweepFunction = inngest.createFunction(
+  {
+    id: "approval-sweep",
+    retries: 2,
+    triggers: { cron: "*/5 * * * *" },
+    // Never two sweeps at once — the run claim makes overlap safe anyway.
+    concurrency: { limit: 1 },
+  },
+  async () => {
+    const result = await step.run("sweep-batches", () =>
+      tracedStep("sweep-batches", null, () => runApprovalSweep()),
+    );
+    return result;
+  },
+);
+
 export const functions = [
   keepalive,
   chatCompletedFunction,
@@ -457,4 +482,5 @@ export const functions = [
   mcpSyncFunction,
   reminderTickFunction,
   routineTickFunction,
+  approvalSweepFunction,
 ];

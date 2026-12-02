@@ -218,6 +218,29 @@ export async function loadRunContext(
 }
 
 /**
+ * Atomically claims a parked run for a resume: `awaiting_approval →
+ * running` (follow-up step 2).
+ *
+ * Exactly one caller can win the flip, so a sweep tick and a batch decision
+ * that land together resume the run once — and a run that was cancelled,
+ * paused or already resumed in the meantime is never woken by the loser.
+ * Returns whether this call did the claiming.
+ */
+export async function claimParkedRunForResume(runId: string): Promise<boolean> {
+  const { data, error } = await supabaseAdmin()
+    .from("agent_runs")
+    .update({ status: "running" })
+    .eq("id", runId)
+    .eq("status", "awaiting_approval")
+    .select("id");
+  if (error) {
+    console.warn("[agent/runs] could not claim the parked run:", error.message);
+    return false;
+  }
+  return Boolean(data?.length);
+}
+
+/**
  * Links a run to the work task it executes.
  *
  * The link is what makes the task's status follow the run. It is written
