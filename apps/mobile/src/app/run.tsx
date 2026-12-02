@@ -10,6 +10,7 @@ import { DEFAULT_AGENT_AVATAR, type Approval, type RunEvent } from '@agent/share
 import { AppHeader, useHeaderInset } from '@/components/app-header';
 import { useErrorDialog } from '@/components/error-dialog-provider';
 import { AgentAvatar } from '@/components/agent-avatar';
+import { ApprovalBatchCard } from '@/components/approval-batch-card';
 import {
   GroupedCard,
   HairlineDivider,
@@ -21,6 +22,12 @@ import {
 import { MarkdownText } from '@/components/markdown-text';
 import { colors, radius, shadow, space } from '@/theme';
 import { cancelRun, decideApproval, fetchRun, pauseRun, resumeRun, type RunDetail } from '@/lib/agents';
+import {
+  decideApprovalBatch,
+  fetchApprovalBatch,
+  type ApprovalBatchDecisionRequest,
+  type ApprovalBatchView,
+} from '@/lib/approvals';
 import { useFocusedPoll } from '@/lib/use-focused-poll';
 
 const ACTIVE = new Set(['queued', 'running', 'awaiting_approval']);
@@ -108,6 +115,17 @@ export default function RunScreen() {
   const events = detail?.events ?? [];
   const children = detail?.children ?? [];
   const pendingApprovals = detail?.pendingApprovals ?? [];
+  // Phase 3B: the approvals of one delegated round share a batch id and are
+  // decided together — one card, one request. Approvals raised outside a
+  // batch (ordinary chat, routines) keep their own inline card.
+  const batchIds = [
+    ...new Set(
+      pendingApprovals
+        .map((approval) => approval.batch_id)
+        .filter((batchId): batchId is string => Boolean(batchId)),
+    ),
+  ];
+  const singleApprovals = pendingApprovals.filter((approval) => !approval.batch_id);
   const answer =
     run?.status === 'succeeded' && run.result && typeof run.result === 'object'
       ? String((run.result as { answer?: string }).answer ?? '')
@@ -319,8 +337,17 @@ export default function RunScreen() {
           </GroupedCard>
         ) : null}
 
-        {/* Pending Approvals */}
-        {pendingApprovals.map((approval) => (
+        {/* Pending Approvals — one card per decision batch (Phase 3B) */}
+        {batchIds.map((batchId) => (
+          <BatchApprovalSection
+            key={batchId}
+            batchId={batchId}
+            onChanged={() => void load()}
+          />
+        ))}
+
+        {/* Pending Approvals — outside a batch */}
+        {singleApprovals.map((approval) => (
           <View
             key={approval.id}
             style={{
@@ -427,6 +454,72 @@ export default function RunScreen() {
         </View>
       </ScrollView>
     </View>
+  );
+}
+
+/**
+ * One decision batch (Phase 3B): the card loads the batch, sends one
+ * request per decision, and refetches both the batch and the run — the
+ * run's own state changes when the last item is decided.
+ */
+function BatchApprovalSection({
+  batchId,
+  onChanged,
+}: {
+  batchId: string;
+  onChanged: () => void;
+}) {
+  const [batch, setBatch] = useState<ApprovalBatchView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmingAll, setConfirmingAll] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const next = await fetchApprovalBatch(batchId);
+      setBatch(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [batchId]);
+
+  // The batch loads when the screen is focused — the same pattern the run
+  // screen itself uses — so it is fresh whenever the user comes back to it.
+  useFocusEffect(
+    useCallback(() => {
+      void load();
+    }, [load]),
+  );
+
+  const decide = useCallback(
+    async (request: ApprovalBatchDecisionRequest) => {
+      setBusy(true);
+      setConfirmingAll(false);
+      try {
+        await decideApprovalBatch(batchId, request);
+        await load();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [batchId, load, onChanged],
+  );
+
+  return (
+    <ApprovalBatchCard
+      batch={batch}
+      error={error}
+      busy={busy}
+      confirmingAll={confirmingAll}
+      onRequestConfirmAll={() => setConfirmingAll(true)}
+      onCancelConfirmAll={() => setConfirmingAll(false)}
+      onDecide={(request) => void decide(request)}
+      onRetry={() => void load()}
+    />
   );
 }
 

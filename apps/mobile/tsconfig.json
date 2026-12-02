@@ -2,7 +2,7 @@
   "extends": "expo/tsconfig.base",
   "compilerOptions": {
     "strict": true,
-    "types": ["expo/types"],
+    "types": ["expo/types", "node"],
     "paths": {
       "@/*": [
         "./src/*"

@@ -82,6 +82,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "lint": "expo lint",
+    "test": "TSX_TSCONFIG_PATH=./tsconfig.test.json node --import tsx --test 'src/**/__tests__/*.test.tsx' 'src/**/__tests__/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },
   "private": true

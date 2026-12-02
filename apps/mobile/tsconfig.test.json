@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"],
+      "@/assets/*": ["./assets/*"],
+      "react-native": ["./scripts/test-stubs/react-native.ts"],
+      "lucide-react-native": ["./scripts/test-stubs/lucide-react-native.ts"],
+      "expo-symbols": ["./scripts/test-stubs/expo-symbols.ts"]
+    }
+  }
+}
