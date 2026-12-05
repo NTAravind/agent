@@ -233,7 +233,7 @@ async function main() {
 
     const { data: runRows } = await admin
       .from("agent_runs")
-      .select("id, scheduled_for")
+      .select("id, scheduled_for, work_task_id")
       .eq("routine_id", routineId ?? "");
     check(
       "the occurrence created exactly one run",
@@ -241,7 +241,32 @@ async function main() {
       `${(runRows ?? []).length} run(s)`,
     );
 
-    // The same occurrence must never create a second run.
+    // Phase 4, step 2: the occurrence is a **task first, then a run** — the
+    // run points at the task, and the task carries the routine's own context.
+    const { data: taskRows } = await admin
+      .from("work_tasks")
+      .select("id, routine_id, conversation_id, agent_id, objective")
+      .eq("routine_id", routineId ?? "");
+    check(
+      "the occurrence created exactly one work task",
+      (taskRows ?? []).length === 1,
+      `${(taskRows ?? []).length} task(s)`,
+    );
+    check(
+      "the run points at the task",
+      Boolean((runRows ?? [])[0]?.work_task_id) &&
+        (runRows ?? [])[0]?.work_task_id === (taskRows ?? [])[0]?.id,
+      `run.task=${(runRows ?? [])[0]?.work_task_id ?? "none"} task.id=${(taskRows ?? [])[0]?.id ?? "none"}`,
+    );
+    check(
+      "the task carries the routine's own context",
+      (taskRows ?? [])[0]?.conversation_id === threadId &&
+        (taskRows ?? [])[0]?.objective === "Summarize my open tasks and AI news.",
+      `conversation=${(taskRows ?? [])[0]?.conversation_id ?? "none"}`,
+    );
+
+    // The same occurrence must never create a second run — and never a second
+    // task either.
     await admin
       .from("routines")
       .update({ next_run_at: occurrence })
@@ -255,6 +280,15 @@ async function main() {
       "the same occurrence never fires twice",
       (runRows2 ?? []).length === 1,
       `${(runRows2 ?? []).length} run(s) after a second tick (skipped=${secondTick.skipped})`,
+    );
+    const { data: taskRows2 } = await admin
+      .from("work_tasks")
+      .select("id")
+      .eq("routine_id", routineId ?? "");
+    check(
+      "the same occurrence never creates a second task",
+      (taskRows2 ?? []).length === 1,
+      `${(taskRows2 ?? []).length} task(s) after a second tick`,
     );
 
     // The next occurrence advanced from the *scheduled* instant — the missed
@@ -411,6 +445,9 @@ async function main() {
     // Cleanup.
     if (createdRoutineIds.length) {
       await admin.from("agent_runs").delete().in("routine_id", createdRoutineIds);
+      // The tasks of the occurrences (Phase 4, step 2) — deleted before the
+      // routines, because the routine pointer is dropped on delete.
+      await admin.from("work_tasks").delete().in("routine_id", createdRoutineIds);
       await admin.from("routines").delete().in("id", createdRoutineIds);
     }
     if (threadId) {

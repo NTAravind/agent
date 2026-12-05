@@ -161,3 +161,22 @@ export const DEFAULT_ROOT_CRITERIA: Record<string, unknown> = {
   min_successful_children: 2,
   require_verification: true,
 };
+
+/**
+ * The criteria of a root task that **already exists**.
+ *
+ * A run that already carries a task uses it as the root of its delegation
+ * tree (Phase 4, step 2: a routine occurrence's task is the root of the
+ * supervisor's tree). Such a task may carry no criteria of its own — a
+ * routine occurrence is created before the supervisor knows its plan — and
+ * then the lead gets the ordinary root criteria, never an empty contract.
+ */
+export function rootCriteriaFor(
+  task: { completion_criteria?: unknown } | null | undefined,
+): Record<string, unknown> {
+  const criteria = task?.completion_criteria;
+  if (criteria && typeof criteria === "object" && Object.keys(criteria).length > 0) {
+    return criteria as Record<string, unknown>;
+  }
+  return DEFAULT_ROOT_CRITERIA;
+}

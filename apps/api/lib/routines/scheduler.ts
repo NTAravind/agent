@@ -1,9 +1,11 @@
 import type { Routine } from "@agent/shared";
+import { TaskBriefSchema } from "@agent/shared";
 
 import { insertMessage } from "@/lib/chat/persist";
 import { inngest } from "@/lib/inngest/client";
-import { agentRunRequested, chatCompleted } from "@/lib/inngest/events";
+import { agentRunRequested, chatCompleted, type AgentRunRequested } from "@/lib/inngest/events";
 import { routineApprovalMode } from "@/lib/agent/dispatch";
+import { postTaskCompleteCard } from "@/lib/agent/task-complete";
 import { sendPush } from "@/lib/push";
 import {
   advanceRoutine,
@@ -12,6 +14,8 @@ import {
 } from "@/lib/routines/store";
 import { computeNextRuns } from "@/lib/routines/schedule";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { syncRunTask } from "@/lib/work-tasks/run-sync";
+import { createWorkTask } from "@/lib/work-tasks/store";
 
 /**
  * The routine scheduler (Phase 10).
@@ -73,11 +77,65 @@ export function routineResultText(routineName: string, answer: string): string {
 }
 
 /**
+ * The client request id of a routine occurrence's work task.
+ *
+ * The **occurrence** — not the goal, not the clock — is the identity: the
+ * same occurrence always resolves to the same task, so a retried fire reuses
+ * the task it created the first time instead of creating a second one.
+ */
+export function routineTaskRequestId(
+  routineId: string,
+  scheduledFor: string,
+): string {
+  return `routine:${routineId}:${scheduledFor}`;
+}
+
+/**
+ * Creates the work task of one routine occurrence (Phase 4, step 2).
+ *
+ * The task is the durable goal behind the run: it carries the routine's
+ * prompt as its objective, the routine's thread as its conversation and the
+ * routine's id — all from the server's own context, never from the model.
+ *
+ * The revision budget is **0**: an occurrence is one attempt. The *schedule*
+ * is the retry mechanism (the next occurrence is a new task), so a failed
+ * run must leave the task row `failed` instead of waiting for a lead-driven
+ * revision that will never come (data-model §6.2).
+ */
+export async function createRoutineTask(
+  routine: Routine,
+  scheduledFor: string,
+  store?: Parameters<typeof createWorkTask>[1],
+): Promise<{ taskId: string; created: boolean }> {
+  const { task, created } = await createWorkTask(
+    {
+      userId: routine.userId,
+      objective: routine.prompt,
+      agentId: routine.agentId,
+      threadId: routine.threadId,
+      conversationId: routine.threadId,
+      routineId: routine.id,
+      clientRequestId: routineTaskRequestId(routine.id, scheduledFor),
+      brief: TaskBriefSchema.parse({
+        objective: routine.prompt,
+        caps: { max_revisions: 0 },
+      }) as unknown as Record<string, unknown>,
+      completionCriteria: {},
+    },
+    store,
+  );
+  return { taskId: task.id, created };
+}
+
+/**
  * Fires every routine that is due. Safe to call repeatedly: the unique
  * `(routine_id, scheduled_for)` index means an occurrence can only ever
  * create one run.
  */
-export async function runRoutineTick(now = new Date()): Promise<RoutineTickResult> {
+export async function runRoutineTick(
+  now = new Date(),
+  deps: RoutineFireDeps = {},
+): Promise<RoutineTickResult> {
   const result: RoutineTickResult = {
     due: 0,
     fired: 0,
@@ -98,7 +156,7 @@ export async function runRoutineTick(now = new Date()): Promise<RoutineTickResul
 
   for (const routine of due) {
     try {
-      const outcome = await fireRoutine(routine, now);
+      const outcome = await fireRoutine(routine, now, {}, deps);
       if (outcome === "fired") result.fired += 1;
       else result.skipped += 1;
     } catch (error) {
@@ -112,22 +170,66 @@ export async function runRoutineTick(now = new Date()): Promise<RoutineTickResul
   return result;
 }
 
+/** The default dispatcher — Inngest. */
+async function defaultSend(event: AgentRunRequested): Promise<void> {
+  await inngest.send(agentRunRequested.create(event));
+}
+
+/** The default memory-extraction dispatcher — Inngest. */
+async function defaultSendMemory(event: {
+  threadId: string;
+  userId: string;
+  messageId: string;
+}): Promise<void> {
+  await inngest.send(chatCompleted.create(event));
+}
+
 /**
- * Fires one routine: creates the run, posts the trigger message and queues
- * the run with Inngest.
+ * The collaborators of one routine fire (injected in the unit tests — the
+ * rules are about the **order** of the calls and the ids they carry, not
+ * about the database).
+ */
+export type RoutineFireDeps = {
+  /** The Supabase client (the live-run check and the run row). */
+  client?: ReturnType<typeof supabaseAdmin>;
+  /** The work-task creator of the occurrence. */
+  createTask?: (
+    routine: Routine,
+    scheduledFor: string,
+  ) => Promise<{ taskId: string; created: boolean }>;
+  /** The thread writer (the trigger message). */
+  insertMessage?: typeof insertMessage;
+  /** The schedule advancer. */
+  advance?: typeof advanceRoutine;
+  /** The Inngest dispatcher. */
+  send?: (event: AgentRunRequested) => Promise<void>;
+  /** The outcome handler (a dispatch failure books the outcome). */
+  handleOutcome?: (runId: string, status: string) => Promise<void>;
+};
+
+/**
+ * Fires one routine: creates the task, then the run, posts the trigger
+ * message and queues the run with Inngest.
  */
 async function fireRoutine(
   routine: Routine,
   now: Date,
   options: { advance?: boolean; scheduledFor?: string; allowOverlap?: boolean } = {},
+  deps: RoutineFireDeps = {},
 ): Promise<"fired" | "skipped"> {
   const scheduledFor = options.scheduledFor ?? routine.nextRunAt ?? now.toISOString();
   const advance = options.advance !== false;
+  const client = deps.client ?? supabaseAdmin();
+  const createTask = deps.createTask ?? createRoutineTask;
+  const writeMessage = deps.insertMessage ?? insertMessage;
+  const advanceSchedule = deps.advance ?? advanceRoutine;
+  const send = deps.send ?? defaultSend;
+  const handleOutcome = deps.handleOutcome ?? handleRoutineOutcome;
 
   // Overlap: the previous run is still going — skip this occurrence and say
   // so in the thread.
-  if (!options.allowOverlap && (await hasLiveRun(routine.id))) {
-    await insertMessage(
+  if (!options.allowOverlap && (await hasLiveRun(routine.id, client))) {
+    await writeMessage(
       routine.userId,
       routine.threadId,
       "assistant",
@@ -142,7 +244,7 @@ async function fireRoutine(
       { optional: true },
     );
     if (advance) {
-      await advanceRoutine(routine.id, {
+      await advanceSchedule(routine.id, {
         nextRunAt: nextOccurrence(routine, scheduledFor),
         lastRunAt: scheduledFor,
       });
@@ -150,9 +252,22 @@ async function fireRoutine(
     return "skipped";
   }
 
+  // The work task is the durable goal behind the run (Phase 4, step 2). It is
+  // created **first**: the run points at it, so a run never exists without the
+  // task that explains it — and the task's status follows the run's.
+  //
+  // The client request id is the *occurrence*, so a retried fire of the same
+  // occurrence reuses the task it created the first time (the idempotency
+  // key is stable). That is the failure window: if the run insert below
+  // fails, the task stays `pending` and the **next attempt of the same
+  // occurrence reuses it** — the window is closed by reuse, never by a second
+  // task and never by a duplicate run (the unique `(routine_id,
+  // scheduled_for)` index still rejects the duplicate run).
+  const { taskId } = await createTask(routine, scheduledFor);
+
   // The run row is the idempotency anchor: the unique (routine_id,
   // scheduled_for) index rejects a duplicate occurrence.
-  const { data: run, error } = await supabaseAdmin()
+  const { data: run, error } = await client
     .from("agent_runs")
     .insert({
       user_id: routine.userId,
@@ -164,6 +279,7 @@ async function fireRoutine(
       status: "queued",
       model: null,
       tz: routine.tz,
+      work_task_id: taskId,
     })
     .select("id")
     .single();
@@ -176,7 +292,7 @@ async function fireRoutine(
 
   // The trigger message: a user-role message marked as routine-sourced, so
   // the app renders a chip instead of a normal bubble.
-  await insertMessage(
+  await writeMessage(
     routine.userId,
     routine.threadId,
     "user",
@@ -189,7 +305,7 @@ async function fireRoutine(
   // fires once and is never backfilled.
   const isOneShot = routine.schedule.frequency === "once";
   if (advance) {
-    await advanceRoutine(routine.id, {
+    await advanceSchedule(routine.id, {
       nextRunAt: isOneShot ? null : nextOccurrence(routine, scheduledFor),
       lastRunAt: scheduledFor,
       ...(isOneShot ? { status: "completed" as const } : {}),
@@ -197,22 +313,20 @@ async function fireRoutine(
   }
 
   try {
-    await inngest.send(
-      agentRunRequested.create({
-        runId: run.id as string,
-        userId: routine.userId,
-        goal: routine.prompt,
-        threadId: routine.threadId,
-        ...(routine.agentId ? { agentId: routine.agentId } : {}),
-        tz: routine.tz,
-        routineId: routine.id,
-        // A routine is **unattended** — there is nobody to ask. `queue` never
-        // parks: a sensitive call is skipped and recorded as `not_executed`
-        // (Phase 4, Q3). `deny` keeps its own behaviour (the call becomes a
-        // proposal). Neither opens an approval row.
-        approvalMode: routineApprovalMode(routine.approvalMode),
-      }),
-    );
+    await send({
+      runId: run.id as string,
+      userId: routine.userId,
+      goal: routine.prompt,
+      threadId: routine.threadId,
+      ...(routine.agentId ? { agentId: routine.agentId } : {}),
+      tz: routine.tz,
+      routineId: routine.id,
+      // A routine is **unattended** — there is nobody to ask. `queue` never
+      // parks: a sensitive call is skipped and recorded as `not_executed`
+      // (Phase 4, Q3). `deny` keeps its own behaviour (the call becomes a
+      // proposal). Neither opens an approval row.
+      approvalMode: routineApprovalMode(routine.approvalMode),
+    });
   } catch (error) {
     // The run could not be dispatched (Inngest unreachable). The occurrence
     // is consumed, so book it as a failure — the streak auto-pauses the
@@ -234,21 +348,28 @@ async function fireRoutine(
 export async function runRoutineNow(
   routine: Routine,
   now = new Date(),
+  deps: RoutineFireDeps = {},
 ): Promise<{ runId: string | null; skipped: boolean }> {
-  const before = await supabaseAdmin()
+  const client = deps.client ?? supabaseAdmin();
+  const before = await client
     .from("agent_runs")
     .select("id")
     .eq("routine_id", routine.id)
     .order("created_at", { ascending: false })
     .limit(1);
 
-  const outcome = await fireRoutine(routine, now, {
-    advance: false,
-    scheduledFor: now.toISOString(),
-    allowOverlap: true,
-  });
+  const outcome = await fireRoutine(
+    routine,
+    now,
+    {
+      advance: false,
+      scheduledFor: now.toISOString(),
+      allowOverlap: true,
+    },
+    deps,
+  );
 
-  const after = await supabaseAdmin()
+  const after = await client
     .from("agent_runs")
     .select("id")
     .eq("routine_id", routine.id)
@@ -283,6 +404,58 @@ export async function hasLiveRun(
 }
 
 /**
+ * The collaborators of the outcome bookkeeping (injected in the unit tests).
+ */
+export type RoutineOutcomeDeps = {
+  /** The Supabase client (the run row, the routine row, the streak reset). */
+  client?: ReturnType<typeof supabaseAdmin>;
+  /** The thread writer (the outcome message). */
+  insertMessage?: typeof insertMessage;
+  /** The failure-streak writer. */
+  recordFailure?: typeof recordRoutineFailure;
+  /** The schedule advancer (the auto-pause). */
+  advance?: typeof advanceRoutine;
+  /** The task sync (the single writer's bridge). */
+  syncTask?: (input: {
+    runId: string;
+    phase: "start" | "park" | "resume" | "success" | "failure" | "cancel";
+  }) => Promise<unknown>;
+  /** The completion card of the task. */
+  postCard?: (runId: string) => Promise<void>;
+  /** The memory-extraction dispatcher. */
+  sendMemory?: (event: { threadId: string; userId: string; messageId: string }) => Promise<void>;
+  /** The push sender. */
+  push?: typeof sendPush;
+};
+
+/**
+ * Keeps a routine occurrence's work task in step with its run (Phase 4,
+ * step 2).
+ *
+ * The run's own status write already syncs the task; this is the safety net
+ * for the paths that fail the run outside the graph (a dispatch failure, an
+ * exhausted Inngest retry). It goes through the **single writer** — never a
+ * direct status update — and it is idempotent: the second call derives the
+ * same status and writes nothing.
+ */
+async function syncRoutineTask(
+  runId: string,
+  status: string,
+  sync: RoutineOutcomeDeps["syncTask"],
+): Promise<void> {
+  if (status !== "succeeded" && status !== "failed") return;
+  const syncTask = sync ?? syncRunTask;
+  try {
+    await syncTask({
+      runId,
+      phase: status === "failed" ? "failure" : "success",
+    });
+  } catch (error) {
+    console.warn("[routines] could not sync the routine's task:", error);
+  }
+}
+
+/**
  * Books the outcome of a routine run: resets the failure streak on success,
  * or counts the failure and auto-pauses after three.
  *
@@ -291,8 +464,24 @@ export async function hasLiveRun(
 export async function handleRoutineOutcome(
   runId: string,
   status: string,
+  deps: RoutineOutcomeDeps = {},
 ): Promise<void> {
-  const { data: run } = await supabaseAdmin()
+  const client = deps.client ?? supabaseAdmin();
+  const writeMessage = deps.insertMessage ?? insertMessage;
+  const recordFailure = deps.recordFailure ?? recordRoutineFailure;
+  const advanceSchedule = deps.advance ?? advanceRoutine;
+  const postCard = deps.postCard ?? postTaskCompleteCard;
+  const sendMemory = deps.sendMemory ?? defaultSendMemory;
+  const push = deps.push ?? sendPush;
+
+  // The task follows the run: a failed occurrence leaves a `failed` task row,
+  // a successful one a `completed` row. The completion card of the task is
+  // posted into the routine thread **once** — the message id is derived from
+  // the run id, so a retried outcome updates the same card.
+  await syncRoutineTask(runId, status, deps.syncTask);
+  await postCard(runId);
+
+  const { data: run } = await client
     .from("agent_runs")
     .select("id, user_id, thread_id, routine_id, result")
     .eq("id", runId)
@@ -307,7 +496,7 @@ export async function handleRoutineOutcome(
 
   if (!row?.routine_id) return;
 
-  const { data: routineRow } = await supabaseAdmin()
+  const { data: routineRow } = await client
     .from("routines")
     .select("id, user_id, name, thread_id, approval_mode")
     .eq("id", row.routine_id)
@@ -325,14 +514,14 @@ export async function handleRoutineOutcome(
   const threadId = row.thread_id ?? routine.thread_id;
 
   if (status === "succeeded") {
-    await supabaseAdmin()
+    await client
       .from("routines")
       .update({ consecutive_failures: 0 })
       .eq("id", routine.id);
 
     const answer = row.result?.answer;
     if (answer) {
-      await insertMessage(
+      await writeMessage(
         routine.user_id,
         threadId,
         "assistant",
@@ -345,18 +534,16 @@ export async function handleRoutineOutcome(
     // Memory extraction runs like any other conversation — the trigger
     // message itself is skipped by the extractor.
     try {
-      await inngest.send(
-        chatCompleted.create({
-          threadId,
-          userId: routine.user_id,
-          messageId: `routine-${routine.id}`,
-        }),
-      );
+      await sendMemory({
+        threadId,
+        userId: routine.user_id,
+        messageId: `routine-${routine.id}`,
+      });
     } catch (error) {
       console.warn("[routines] could not queue memory extraction:", error);
     }
 
-    await sendPush(routine.user_id, [
+    await push(routine.user_id, [
       {
         title: routine.name,
         body: answer ? answer.slice(0, 120) : "The routine finished.",
@@ -372,10 +559,10 @@ export async function handleRoutineOutcome(
   }
 
   if (status === "failed") {
-    const failures = await recordRoutineFailure(routine.id);
+    const failures = await recordFailure(routine.id);
     const paused = failures >= MAX_CONSECUTIVE_FAILURES;
 
-    await insertMessage(
+    await writeMessage(
       routine.user_id,
       threadId,
       "assistant",
@@ -393,7 +580,7 @@ export async function handleRoutineOutcome(
     );
 
     if (paused) {
-      await advanceRoutine(routine.id, {
+      await advanceSchedule(routine.id, {
         nextRunAt: null,
         lastRunAt: new Date().toISOString(),
         status: "paused",
@@ -401,7 +588,7 @@ export async function handleRoutineOutcome(
       });
     }
 
-    await sendPush(routine.user_id, [
+    await push(routine.user_id, [
       {
         title: `${routine.name} failed`,
         body: paused ? "The routine has been paused." : "The routine run failed.",

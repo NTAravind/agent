@@ -41,6 +41,7 @@ import {
   evaluateCriteria,
   parseFlaggedDigests,
   parseVerification,
+  rootCriteriaFor,
   type RootOutcome,
 } from "@/lib/agent/delegation-outcome";
 import { primeMobileModel } from "@/lib/models/catalog";
@@ -674,9 +675,13 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     const context = await loadRunContext(runId);
     if (context?.work_task_id) {
       const existing = await getWorkTask(context.work_task_id, userId);
+      // The criteria of the task that already exists — the default when it
+      // carries none. A routine occurrence's task is created before the
+      // supervisor knows its plan, so it has no criteria of its own; the
+      // lead still gets the ordinary root criteria.
       return {
         taskId: context.work_task_id,
-        criteria: existing?.completion_criteria ?? DEFAULT_ROOT_CRITERIA,
+        criteria: rootCriteriaFor(existing),
       };
     }
 

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 
 import { pickCrossProviderModel, toProposals, verificationPrompt } from "../supervisor";
+import {
+  DEFAULT_ROOT_CRITERIA,
+  rootCriteriaFor,
+} from "@/lib/agent/delegation-outcome";
 import type { ProposedAction } from "@agent/shared";
 
 /**
@@ -11,6 +17,35 @@ import type { ProposedAction } from "@agent/shared";
  * (`lib/agent/delegation.ts` — its own test file); what is left here is the
  * model's output → the planner's proposals, and the cross-provider verifier.
  */
+
+describe("the root task of a delegation", () => {
+  it("keeps the criteria of the task that already exists", () => {
+    assert.deepEqual(
+      rootCriteriaFor({ completion_criteria: { sources: 3 } }),
+      { sources: 3 },
+    );
+  });
+
+  it("falls back to the default criteria when the task carries none", () => {
+    // A routine occurrence's task (Phase 4, step 2) is created before the
+    // supervisor knows its plan, so it has no criteria of its own — the lead
+    // still gets the ordinary root contract.
+    assert.deepEqual(rootCriteriaFor({ completion_criteria: {} }), DEFAULT_ROOT_CRITERIA);
+    assert.deepEqual(rootCriteriaFor(null), DEFAULT_ROOT_CRITERIA);
+    assert.deepEqual(rootCriteriaFor(undefined), DEFAULT_ROOT_CRITERIA);
+  });
+
+  it("uses the run's own task as the root (a routine occurrence's task)", () => {
+    // The supervisor never creates a second root when the run already has a
+    // task: it links to it and delegates under it.
+    const supervisor = readFileSync(
+      join(import.meta.dirname, "..", "supervisor.ts"),
+      "utf8",
+    );
+    assert.match(supervisor, /if \(context\?\.work_task_id\)/);
+    assert.match(supervisor, /taskId: context\.work_task_id/);
+  });
+});
 
 describe("the delegate model's proposals", () => {
   it("keeps the model's briefs and fills the server-owned fields", () => {
