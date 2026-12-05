@@ -157,7 +157,7 @@ The precedence (`apps/api/lib/mcp/approval-default.ts`): **high risk → the use
 - a tool's **name** or **description** (a remote server writes its own prose — a tool called `read_messages` may be anything);
 - an **unverified** server's `readOnlyHint`;
 - a **mutating** tool whose classifier disagrees with the annotation;
-- a tool whose `risk_level` is not low (high risk always needs a human);
+- a tool the classifier does not call **low risk** — medium and high both keep the approval (high risk always needs a human, whatever it carries);
 - a **seeded** permission row — attaching an integration writes one per tool with the catalog default, and that is *not* a user choice (it lives in `approval_override = NULL`, so it never freezes the server's judgement);
 - any **unknown annotation key** (only the known boolean hints and a short title survive `parseToolAnnotations`).
 
@@ -257,7 +257,7 @@ This check writes **no database row** and sends **no** email — its stores are 
 
 1. **The verb scan is the only cross-check on a verified server's `readOnlyHint`.** A server on the verified catalog that annotates a **mutating** tool `readOnlyHint: true` is caught only when its name or description contains a destructive/write verb (`delete`, `send`, `update`, …). A server that deliberately avoids those words in both the name and the description would pass the classifier as low risk and the tool would run unattended. The trust in `is_verified` is the real mitigation — a verified server is a server *we* chose — but the classifier is a heuristic, not a proof. **Mitigation**: the user can override any tool in either direction (`approval_override`), and every waiver is on the timeline as an `approval_waived` event.
 2. **The catalog default moved — in the safe direction, but visibly.** The old default was derived from the tool's name and description, so tools named `read_*` used to be approval-free. `0031` reset every catalog row without a read-only annotation to approval-required: **99 of 99** tools now require approval until the next discovery stores a real annotation. A user who attached an integration before this change will find its reads asking for approval again until the server is re-discovered.
-3. **A seeded permission row is indistinguishable from a user decision unless the column exists.** The `approval_override` backfill runs **before** the catalog defaults are reset, so a row that genuinely differed from the default became an explicit override and a seeded row did not. A row seeded *after* the migration carries `NULL` and behaves correctly. If someone hand-writes `approval_required` without touching `approval_override`, the server's judgement wins — the safe direction, but it can surprise an operator who expected the column to be authoritative.
+3. **A hand-edited permission row is not a decision.** The `approval_override` backfill runs **before** the catalog defaults are reset, so a row that genuinely differed from the default became an explicit override and a seeded row did not. A row seeded *after* the migration carries `NULL` and behaves correctly. If someone hand-writes `approval_required` without touching `approval_override`, the server's judgement wins — the safe direction, but it can surprise an operator who expected the column to be authoritative.
 4. **The provenance corpus is only as good as the tools that fetched the data.** A round that decides an address from **model knowledge** (no fetch) is flagged as not-in-research — correct, but noisy. The flag is an override (the user can approve the item), not a hard block, so a legitimate address from memory costs a tap.
 5. **A hostile page that literally carries an address vouches for it.** The corpus says "the page carried this target", not "the page endorsed it". A page that lists `victim@example.com` as a contact makes that address pass the provenance check. The check is about *where the address came from*, not about whether sending to it is wise.
 6. **The late-round cap is a count, not a cost.** Eight late-round MCP tools can each be an expensive remote call. The cap bounds the *number* of offered tools; it does not bound what they cost.
@@ -276,6 +276,7 @@ This check writes **no database row** and sends **no** email — its stores are 
 | `87a1a24` | Part C — a trusted MCP read needs no approval |
 | `7dd6974` | A3 — the real-database check for the batch flow |
 | `ef69f46` | the docs — the harness, the migration plan, Q7 |
+| `725a4b3` | this report |
 
 The Phase 4/5 migrations move to `0032`+ and a possible Phase 6/7 marker to `0035_*` (`docs/bots/phase-1/migration-plan.md`); only the numbering changed.
 
