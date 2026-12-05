@@ -20,10 +20,12 @@ export type AgentRunRequested = {
   groupId?: string;
   /**
    * Sensitive-tool policy. "gate" (default) parks the run on an approval;
-   * "deny" auto-denies sensitive calls. A routine with
-   * `approval_mode='deny'` fires its runs with "deny".
+   * "deny" auto-denies sensitive calls; "queue" is the **unattended** mode —
+   * a sensitive call is skipped and recorded as `not_executed` (Phase 4,
+   * Q3). A routine fires with its own `approval_mode`: `deny` → "deny",
+   * `queue` → "queue".
    */
-  approvalMode?: "gate" | "deny";
+  approvalMode?: "gate" | "deny" | "queue";
 };
 
 export type ApprovalDecided = {

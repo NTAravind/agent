@@ -20,6 +20,7 @@ import {
   updateRunStrict,
 } from "@/lib/agent/runs";
 import {
+  buildProposal,
   processDeniedCalls,
   storeProposedActions,
   type ProposalArgSchema,
@@ -336,9 +337,12 @@ type GraphDeps = {
   /**
    * Sensitive-tool policy. "gate" (default) parks the run on an approval;
    * "deny" auto-denies sensitive calls without parking — used for supervisor
-   * child runs, which must never block their parent on a human decision.
+   * child runs, which must never block their parent on a human decision;
+   * "queue" is the **unattended** mode (Phase 4, Q3): a routine-fired run
+   * with nobody to ask skips the sensitive call, records it as
+   * `not_executed` and continues — it never parks either.
    */
-  approvalMode?: "gate" | "deny";
+  approvalMode?: "gate" | "deny" | "queue";
   /**
    * The delegation ceiling (Phase 3A): the tools the parent granted this
    * run. `null` = unrestricted. A call outside the ceiling is refused by the
@@ -794,6 +798,11 @@ export type ToolRoundState = {
   toolLog: string[];
   toolAllow?: string[] | null;
   proposedActions?: ProposedAction[];
+  /**
+   * The sensitive calls this round skipped instead of executing (Phase 4,
+   * Q3) — the unattended (`queue`) path.
+   */
+  notExecuted?: ProposedAction[];
   /** The targets observed in raw tool output (Phase 3C, A1). */
   observedTargets?: string[];
   loadedSkills?: Array<{ slug: string; body: string }>;
@@ -819,8 +828,10 @@ export type ToolNodesDeps = {
    * "gate" (default): a sensitive call without an approval parks the run.
    * "deny": a sensitive call is recorded as a proposal and the run keeps
    * going — the delegated child's path (ADR §7).
+   * "queue": a sensitive call is skipped and recorded as `not_executed` — the
+   * unattended routine path (Phase 4, Q3).
    */
-  approvalMode?: "gate" | "deny";
+  approvalMode?: "gate" | "deny" | "queue";
   /** The work task proposals are recorded on (deny mode only). */
   workTaskId?: string | null;
   mcp?: McpToolRuntime | null;
@@ -908,6 +919,12 @@ export function makeToolNodes(deps: ToolNodesDeps): {
     const approved: ToolCallInfo[] = [];
     /** Proposals recorded in this round (Phase 3B). */
     const proposed: ProposedAction[] = [];
+    /**
+     * The sensitive calls this round skipped instead of executing (Phase 4,
+     * Q3): an unattended run in `queue` mode has nobody to ask, so it never
+     * parks — the call is recorded and the run continues.
+     */
+    const notExecuted: ProposedAction[] = [];
     /** Approval ids already granted in this round — one decision, one call. */
     const granted = new Set<string>();
 
@@ -943,7 +960,55 @@ export function makeToolNodes(deps: ToolNodesDeps): {
       (await requiresApproval(userId, call.name, call.args as Record<string, unknown>)) ||
       (mcp?.requiresApproval(call.name) ?? false);
 
-    if (approvalMode === "deny") {
+    if (approvalMode === "queue") {
+      // An **unattended** run — a routine in `queue` mode — never parks
+      // (Phase 4, Q3): there is nobody to ask, and a parked routine blocks
+      // every later occurrence of its own schedule. A sensitive call is
+      // **skipped**: it is recorded as `not_executed` (the exact tool, args
+      // and digest) and the run continues. Nothing is executed, no approval
+      // row is opened, and the run never becomes `awaiting_approval`.
+      for (const call of permitted) {
+        if (!(await needsApproval(call))) {
+          approved.push(call);
+          continue;
+        }
+        // The same acceptance rules a proposal goes through (the ceiling and
+        // the tool's own schema): a call that could not have been recorded
+        // is reported, never silently dropped.
+        const outcome = buildProposal({
+          tool: call.name,
+          args: call.args as Record<string, unknown>,
+          schema: schemaFor(call.name),
+          rationale: `${rationaleFor(call)} — not executed: this unattended run has nobody to ask for approval`,
+          childTaskId: workTaskId,
+          childRunId: runId,
+          ceiling,
+        });
+        if (!outcome.ok) {
+          toolLog.push(
+            `→ ${call.name} could not be recorded (${outcome.reason}): do not retry it; achieve the task another way.`,
+          );
+          await appendRunEvent(runId, "error", {
+            tool: call.name,
+            message: `not_executed rejected — ${outcome.reason}`,
+            detail: outcome.detail,
+          });
+          continue;
+        }
+        notExecuted.push(outcome.proposal);
+        // The model is told what happened, so it re-plans instead of retrying.
+        toolLog.push(
+          `→ ${call.name} needs approval, but this run is unattended: it was recorded as NOT EXECUTED and did not run. Do not retry it; achieve the task another way or summarize what you know.`,
+        );
+        await appendRunEvent(runId, "message", {
+          node: "tool_gate",
+          message: "unattended run — a sensitive call was recorded as not_executed",
+          tool: call.name,
+          args_digest: outcome.proposal.args_digest,
+          reason: outcome.proposal.rationale,
+        });
+      }
+    } else if (approvalMode === "deny") {
       // A delegated child never parks and never executes a sensitive call
       // itself (ADR §7 amended, Phase 3B): the call is recorded as a
       // proposal and the child keeps working. The lead raises one batch
@@ -1077,12 +1142,14 @@ export function makeToolNodes(deps: ToolNodesDeps): {
       approved: approved.length,
       denied: toolLog.length,
       ...(proposed.length > 0 ? { proposed: proposed.length } : {}),
+      ...(notExecuted.length > 0 ? { notExecuted: notExecuted.length } : {}),
     });
 
     return {
       pendingCalls: approved,
       toolLog,
       ...(proposed.length > 0 ? { proposedActions: proposed } : {}),
+      ...(notExecuted.length > 0 ? { notExecuted } : {}),
     };
   };
 
@@ -1245,6 +1312,30 @@ export function makeToolNodes(deps: ToolNodesDeps): {
   return { toolGateNode, toolExecNode };
 }
 
+/**
+ * The run row's `result` payload for a finished single-agent run.
+ *
+ * The answer always; a group handoff when the run produced one; and the
+ * calls an **unattended** run skipped instead of executing as
+ * `not_executed` (Phase 4, Q3) — the durable place the user finds what was
+ * proposed and deliberately not run. The key is the same one the
+ * supervisor's unattended round uses, so one read path shows both.
+ */
+export function agentResultPayload(state: {
+  answer: string;
+  handoff?: GroupHandoff;
+  notExecuted?: readonly ProposedAction[];
+}): Record<string, unknown> {
+  const notExecuted = state.notExecuted ?? [];
+  return {
+    answer: state.answer,
+    ...(state.handoff ? { handoff: state.handoff } : {}),
+    ...(notExecuted.length > 0
+      ? { not_executed: notExecuted.map((entry) => ({ ...entry })) }
+      : {}),
+  };
+}
+
 /** Shared tail: writes the run row from the graph's final state. */
 async function finalizeRun(
   runId: string,
@@ -1262,10 +1353,11 @@ async function finalizeRun(
     // instead of finishing without an answer.
     await updateRunStrict(runId, {
       status: "succeeded",
-      result: {
+      result: agentResultPayload({
         answer: finalState.result,
         ...(finalState.groupHandoff ? { handoff: finalState.groupHandoff } : {}),
-      },
+        ...(finalState.notExecuted ? { notExecuted: finalState.notExecuted } : {}),
+      }),
       model: finalState.finalModel,
       // `tokens` is this invoke's usage. A run that parked on an approval was
       // already charged for the tokens it burned before parking, so the
@@ -1362,7 +1454,7 @@ export type RunAgentInput = {
   threadId?: string | null;
   preferredModel?: string;
   /** Sensitive-tool policy; supervisor child runs pass "deny" (never park). */
-  approvalMode?: "gate" | "deny";
+  approvalMode?: "gate" | "deny" | "queue";
   /**
    * The delegation ceiling (Phase 3A): the tools the parent granted this
    * run. `null` = unrestricted. Enforced by the gate and by the offered set.

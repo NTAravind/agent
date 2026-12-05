@@ -1,7 +1,7 @@
 import { runAgent, resumeAgentRun, type RunAgentInput } from "@/lib/agent/graph";
 import { runSupervisor, resumeSupervisorRun } from "@/lib/agent/supervisor";
 import { runGroup } from "@/lib/agent/group";
-import { selectRunDispatch, resolveApprovalMode } from "@/lib/agent/dispatch";
+import { selectRunDispatch, resolveApprovalMode, routineApprovalMode } from "@/lib/agent/dispatch";
 import { listPendingByRunTree } from "@/lib/approvals";
 import type { Approval } from "@agent/shared";
 import { updateRun } from "@/lib/agent/runs";
@@ -191,6 +191,7 @@ export async function resumeExecution(input: {
 
   // A routine-fired run keeps its approval policy across a resume: the
   // routine's `approval_mode` decides whether a sensitive call parks the run.
+  // `queue` is the unattended mode — it never parks (Phase 4, Q3).
   let approvalMode: RunAgentInput["approvalMode"];
   if (row.routine_id) {
     const { data: routine } = await supabaseAdmin()
@@ -200,7 +201,7 @@ export async function resumeExecution(input: {
       .eq("user_id", input.userId)
       .maybeSingle();
     const mode = (routine as { approval_mode?: string } | null)?.approval_mode;
-    approvalMode = mode === "deny" ? "deny" : "gate";
+    approvalMode = routineApprovalMode(mode);
   }
 
   return await executeRun({

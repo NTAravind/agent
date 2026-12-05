@@ -88,6 +88,17 @@ export const AgentState = Annotation.Root({
     default: () => [],
   }),
   /**
+   * The sensitive calls this run **skipped instead of executing** (Phase 4,
+   * Q3): an unattended run (a routine in `queue` mode) has nobody to ask, so
+   * it never parks — the call is recorded here and the run continues. The
+   * reducer dedupes by `(tool, args_digest)` and caps the list, so a re-entered
+   * gate cannot duplicate or balloon it.
+   */
+  notExecuted: Annotation<ProposedAction[]>({
+    reducer: (prev, next) => mergeProposalState(prev, next),
+    default: () => [],
+  }),
+  /**
    * The targets the run **observed** in raw tool output (Phase 3C, A1):
    * the candidate addresses, URLs and phone numbers extracted from the
    * tools that fetched external data. Only the candidates are kept — never

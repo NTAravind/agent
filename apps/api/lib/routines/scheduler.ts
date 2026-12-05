@@ -3,6 +3,7 @@ import type { Routine } from "@agent/shared";
 import { insertMessage } from "@/lib/chat/persist";
 import { inngest } from "@/lib/inngest/client";
 import { agentRunRequested, chatCompleted } from "@/lib/inngest/events";
+import { routineApprovalMode } from "@/lib/agent/dispatch";
 import { sendPush } from "@/lib/push";
 import {
   advanceRoutine,
@@ -205,9 +206,11 @@ async function fireRoutine(
         ...(routine.agentId ? { agentId: routine.agentId } : {}),
         tz: routine.tz,
         routineId: routine.id,
-        // A routine can opt out of the approval gate entirely: "deny"
-        // auto-denies sensitive tool calls instead of parking the run.
-        approvalMode: routine.approvalMode === "deny" ? "deny" : "gate",
+        // A routine is **unattended** — there is nobody to ask. `queue` never
+        // parks: a sensitive call is skipped and recorded as `not_executed`
+        // (Phase 4, Q3). `deny` keeps its own behaviour (the call becomes a
+        // proposal). Neither opens an approval row.
+        approvalMode: routineApprovalMode(routine.approvalMode),
       }),
     );
   } catch (error) {
