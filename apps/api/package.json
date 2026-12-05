@@ -11,7 +11,8 @@
     "test": "node --import tsx --test 'lib/**/__tests__/*.test.ts'",
     "perf:report": "node --import tsx scripts/perf-report.ts",
     "check:providers": "tsx scripts/check-providers.ts",
-    "check:batch": "node --env-file=.env.local --import tsx scripts/check-batch-live.ts"
+    "check:batch": "node --env-file=.env.local --import tsx scripts/check-batch-live.ts",
+    "check:batch-db": "node --env-file=.env.local --import tsx scripts/check-batch-db.ts"
   },
   "dependencies": {
     "@agent/shared": "*",
