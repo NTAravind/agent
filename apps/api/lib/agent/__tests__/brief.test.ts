@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  briefAllowedTools,
+  briefToolRounds,
   buildChildBrief,
+  ceilingFromBrief,
   stageContextFromResults,
   validateStepLimit,
   ProposedBriefSchema,
@@ -190,6 +193,32 @@ describe("structured brief", () => {
     assert.equal(validateStepLimit(undefined, 10, 50), 10);
     assert.equal(validateStepLimit(Number.NaN, 10, 50), 10);
     assert.equal(validateStepLimit(2.2, 10, 50), 10);
+  });
+
+  it("restores the brief's tool-round limit (Phase 3C)", () => {
+    assert.equal(briefToolRounds({ max_tool_rounds: 2 }), 2);
+    assert.equal(briefToolRounds({ max_tool_rounds: 10 }), 10);
+    // Beyond the server's bound it is clamped, never raised.
+    assert.equal(briefToolRounds({ max_tool_rounds: 99 }), 10);
+    // A brief that carries none leaves the graph's own bound in place.
+    assert.equal(briefToolRounds({}), null);
+    assert.equal(briefToolRounds(null), null);
+    assert.equal(briefToolRounds({ max_tool_rounds: 0 }), null);
+    assert.equal(briefToolRounds({ max_tool_rounds: "4" }), null);
+  });
+
+  it("restores the tool names a brief names (Phase 3C, Part B)", () => {
+    assert.deepEqual(
+      briefAllowedTools({ allowed_tools: ["web_search", "mcp_demo_read_mail"] }),
+      ["web_search", "mcp_demo_read_mail"],
+    );
+    // An empty list means the brief names no tool — not "no restriction".
+    assert.deepEqual(briefAllowedTools({ allowed_tools: [] }), []);
+    assert.deepEqual(briefAllowedTools({}), []);
+    assert.deepEqual(briefAllowedTools(null), []);
+    // The ceiling keeps its own convention: an empty list = unrestricted.
+    assert.equal(ceilingFromBrief({ allowed_tools: [] }), null);
+    assert.deepEqual(ceilingFromBrief({ allowed_tools: ["web_search"] }), ["web_search"]);
   });
 
   it("writes the server's caps into the brief", () => {

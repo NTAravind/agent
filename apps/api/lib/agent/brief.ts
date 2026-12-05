@@ -221,3 +221,33 @@ export function ceilingFromBrief(brief: unknown): string[] | null {
   );
   return briefCeiling(names);
 }
+
+/**
+ * The tool names a stored brief **names** — the raw `allowed_tools` list.
+ *
+ * Unlike `ceilingFromBrief` this does not turn an empty list into "no
+ * restriction": it answers "which tools did this brief name?", which is
+ * what the late-round MCP rule asks (Phase 3C, Part B). A brief that names
+ * no tool names none.
+ */
+export function briefAllowedTools(brief: unknown): string[] {
+  const allowed = (brief as { allowed_tools?: unknown } | null)?.allowed_tools;
+  if (!Array.isArray(allowed)) return [];
+  return allowed.filter(
+    (name): name is string => typeof name === "string" && name.length > 0,
+  );
+}
+
+/**
+ * The tool-round limit a stored brief carries (Phase 3C).
+ *
+ * `null` when the brief carries none — the caller then uses the graph's own
+ * bound. A value above the server's maximum is clamped to it.
+ */
+export function briefToolRounds(brief: unknown): number | null {
+  const rounds = (brief as { max_tool_rounds?: unknown } | null)?.max_tool_rounds;
+  if (typeof rounds !== "number" || !Number.isInteger(rounds) || rounds < 1) {
+    return null;
+  }
+  return Math.min(rounds, MAX_ALLOWED_TOOL_ROUNDS);
+}

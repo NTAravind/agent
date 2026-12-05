@@ -40,7 +40,8 @@ import {
   isEmptyThreadError,
 } from "@/lib/agent/pause";
 import { getCheckpointer } from "@/lib/agent/checkpointer";
-import { ceilingFromBrief } from "@/lib/agent/brief";
+import { briefAllowedTools, briefToolRounds, ceilingFromBrief } from "@/lib/agent/brief";
+import { lateMcpTools } from "@/lib/agent/late-tools";
 import {
   MAX_AGENT_STEPS,
   MAX_TOOL_ROUNDS_PER_STEP,
@@ -170,6 +171,11 @@ const TOOL_LOG_CAPS: Record<string, number> = { load_skill: 8_000 };
  * `ceiling` is the **delegation ceiling** (Phase 3A): the tools the parent
  * granted the child. It is applied on top of everything else — the offered
  * set is always a subset of it, and the gate refuses a call outside it.
+ *
+ * `lateMcpNames` are the MCP tools that may stay offered after the core-only
+ * heuristic kicks in (Phase 3C, Part B — Q7): the named, enabled, in-ceiling
+ * ones, already capped by the caller (`lateMcpTools`). They are ordinary
+ * tools — they go through the gate and the exec node like every other call.
  */
 export function toolsForStep(
   allTools: Record<string, Tool>,
@@ -180,34 +186,43 @@ export function toolsForStep(
   groupToolNames: readonly string[] = [],
   /** The delegation ceiling — the child's granted tool set. */
   ceiling: readonly string[] | null = null,
+  /** The MCP tools that may stay in a late round (Phase 3C, Part B). */
+  lateMcpNames: readonly string[] = [],
 ): Record<string, Tool> | undefined {
   // On the final forced-summary round, send NO tools — the model must write prose.
   if (round >= maxRounds) return undefined;
+
+  // The late-round MCP tools: only the ones the runtime really has.
+  const late = lateMcpNames.filter((name) => Boolean(allTools[name]));
+
+  // The round's base set: the first 2 rounds see everything, later rounds
+  // see the core tools plus the MCP tools the server vouches for.
+  const base: Record<string, Tool> = {};
+  if (round < 2) {
+    Object.assign(base, allTools);
+  } else {
+    for (const [name, tool] of Object.entries(allTools)) {
+      if (CORE_TOOLS.has(name) || groupToolNames.includes(name) || late.includes(name)) {
+        base[name] = tool;
+      }
+    }
+  }
+
   // Skill narrowing: once a loaded skill declared `tools`, only that
   // intersection is offered (the skill's intent beats the generic heuristic).
+  // A skill may only **narrow**: it can drop a late-round MCP tool, never
+  // add one the server did not offer.
   // Group tools are never narrowed away: handoff/consult/post are the whole
   // point of a member turn and are not part of a skill's vocabulary.
   if (allow) {
+    const allowed = new Set(allow);
     const narrowed: Record<string, Tool> = {};
-    for (const name of allow) {
-      const candidate = allTools[name];
-      if (candidate) narrowed[name] = candidate;
+    for (const [name, tool] of Object.entries(base)) {
+      if (allowed.has(name) || groupToolNames.includes(name)) narrowed[name] = tool;
     }
-    for (const name of groupToolNames) {
-      const candidate = allTools[name];
-      if (candidate) narrowed[name] = candidate;
-    }
-    return Object.keys(narrowed).length > 0 ? narrowed : undefined;
+    return narrowToCeiling(narrowed, ceiling, groupToolNames);
   }
-  // First 2 rounds: full tool set. After that: core only (memory/MCP tools rarely needed late).
-  if (round < 2) {
-    return narrowToCeiling(allTools, ceiling, groupToolNames);
-  }
-  const filtered: Record<string, Tool> = {};
-  for (const [name, tool] of Object.entries(allTools)) {
-    if (CORE_TOOLS.has(name) || groupToolNames.includes(name)) filtered[name] = tool;
-  }
-  return narrowToCeiling(filtered, ceiling, groupToolNames);
+  return narrowToCeiling(base, ceiling, groupToolNames);
 }
 
 /**
@@ -337,6 +352,18 @@ type GraphDeps = {
    */
   forbiddenTools?: readonly string[];
   /**
+   * The MCP tools that may stay offered after the core-only heuristic
+   * (Phase 3C, Part B — Q7): the named, enabled, in-ceiling ones, already
+   * capped. Empty means "no MCP tool in a late round".
+   */
+  lateMcpNames?: readonly string[];
+  /**
+   * The most tool rounds one step may take (Phase 3C — the brief's
+   * `max_tool_rounds`, enforced end to end). Defaults to the graph's own
+   * bound.
+   */
+  maxToolRounds?: number;
+  /**
    * The work task this run is bound to (Phase 3B). A delegated child's
    * proposals are stored on it when the run succeeds; a run without a task
    * records proposals in state only.
@@ -355,6 +382,11 @@ function buildGraph(deps: GraphDeps) {
   const ceiling = deps.ceiling ?? null;
   const forbiddenTools = deps.forbiddenTools ?? [];
   const workTaskId = deps.workTaskId ?? null;
+  // The most tool rounds one step may take: the brief's own limit when the
+  // run has one (Phase 3C), the graph's bound otherwise.
+  const maxToolRounds = deps.maxToolRounds ?? MAX_TOOL_ROUNDS_PER_STEP;
+  // The MCP tools that may stay offered in a late round (Phase 3C, Part B).
+  const lateMcpNames = deps.lateMcpNames ?? [];
   const tools = declarationTools(mcp, deps.group, forbiddenTools);
   // The group tools that are attached to this turn. They survive the late
   // round heuristic and any skill narrowing — a member turn must always be
@@ -457,11 +489,19 @@ function buildGraph(deps: GraphDeps) {
       ? `\n\nNote: a previous attempt had problems: ${state.revisionNote}\nTake that into account.`
       : "";
     const finalRound =
-      state.roundsThisStep >= MAX_TOOL_ROUNDS_PER_STEP
+      state.roundsThisStep >= maxToolRounds
         ? "\n\nThis is your FINAL round for this step: do not call tools; write the step summary now."
         : "";
 
-    await nodeEvent("act_llm", "node_start", { step: step.slice(0, 200), round: state.roundsThisStep + 1 });
+    await nodeEvent("act_llm", "node_start", {
+      step: step.slice(0, 200),
+      round: state.roundsThisStep + 1,
+      // The late-round MCP tools the server vouched for (Phase 3C, Part B) —
+      // the timeline says which ones stayed on the table.
+      ...(state.roundsThisStep >= 2 && lateMcpNames.length > 0
+        ? { lateMcp: [...lateMcpNames] }
+        : {}),
+    });
 
     try {
       const { text, result, modelId } = await generateTextWithFallback({
@@ -497,10 +537,11 @@ function buildGraph(deps: GraphDeps) {
         tools: toolsForStep(
           tools,
           state.roundsThisStep,
-          MAX_TOOL_ROUNDS_PER_STEP,
+          maxToolRounds,
           state.toolAllow,
           groupToolNames,
           ceiling,
+          lateMcpNames,
         ) as never,
         stopWhen: isStepCount(1),
         modelIds: actingModelIds,
@@ -1379,11 +1420,21 @@ async function runTimeZone(runId: string): Promise<string> {
  * delegation (a parked approval, a retry); the ceiling comes back from the
  * brief, never from the model.
  *
+ * The brief also carries the **tool names** it names (`allowed_tools`, as
+ * opposed to the ceiling's "unrestricted" convention) and the **tool-round
+ * limit** (`max_tool_rounds`) — both are restored here, so a resumed run
+ * gets the same late-round tool set and the same round budget as its first
+ * attempt.
+ *
  * A **child** (a delegated child or a group member turn) may never start
  * background work: that would grow a tree outside the bounded delegation.
  */
 export async function runPolicy(runId: string): Promise<{
   ceiling: string[] | null;
+  /** The tool names the brief names (empty = it names none). */
+  allowedTools: string[];
+  /** The brief's tool-round limit (null = the graph's own bound). */
+  maxToolRounds: number | null;
   isChild: boolean;
   workTaskId: string | null;
 }> {
@@ -1397,15 +1448,26 @@ export async function runPolicy(runId: string): Promise<{
     | null;
   const isChild = Boolean(row?.parent_run_id);
   const workTaskId = row?.work_task_id ?? null;
-  if (!row?.work_task_id) return { ceiling: null, isChild, workTaskId };
+  if (!row?.work_task_id) {
+    return {
+      ceiling: null,
+      allowedTools: [],
+      maxToolRounds: null,
+      isChild,
+      workTaskId,
+    };
+  }
 
   const { data: task } = await supabaseAdmin()
     .from("work_tasks")
     .select("brief")
     .eq("id", row.work_task_id)
     .maybeSingle();
+  const brief = (task as { brief?: unknown } | null)?.brief;
   return {
-    ceiling: ceilingFromBrief((task as { brief?: unknown } | null)?.brief),
+    ceiling: ceilingFromBrief(brief),
+    allowedTools: briefAllowedTools(brief),
+    maxToolRounds: briefToolRounds(brief),
     isChild,
     workTaskId,
   };
@@ -1479,6 +1541,21 @@ async function runAgentInternal(
   const ceiling = input.ceiling ?? policy.ceiling;
   const forbiddenTools = policy.isChild ? CHILD_FORBIDDEN_TOOLS : [];
 
+  // The most tool rounds one step may take: the brief's own limit (Phase
+  // 3C), the graph's bound when the run has no brief.
+  const maxToolRounds = policy.maxToolRounds ?? MAX_TOOL_ROUNDS_PER_STEP;
+
+  // The MCP tools that may stay offered in a late round (Phase 3C, Part B):
+  // a delegated child may keep only the tools its brief names, a run that
+  // was not delegated keeps the agent's own enabled MCP set. The ceiling
+  // still applies, and the list is capped (default 8, hard max 12).
+  const mcpNames = mcp ? [...mcp.tools.keys()] : [];
+  const lateMcpNames = lateMcpTools({
+    runtimeNames: mcpNames,
+    named: policy.isChild ? policy.allowedTools : mcpNames,
+    ceiling,
+  });
+
   const compiled = buildGraph({
     runId,
     userId,
@@ -1488,6 +1565,8 @@ async function runAgentInternal(
     approvalMode: input.approvalMode,
     ceiling,
     forbiddenTools,
+    lateMcpNames,
+    maxToolRounds,
     workTaskId: policy.workTaskId,
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: input.tz ?? (await runTimeZone(runId)),
