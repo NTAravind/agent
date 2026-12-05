@@ -8,16 +8,27 @@
  *
  * These types mirror the server's `BatchView`
  * (`apps/api/lib/agent/approval-batch.ts`): `items` are the decidable ones
- * (clean, plus provenance-flagged items the user may override one by one),
- * `flagged` holds what the verifier flagged (shown for review, never
+ * (clean, plus deterministically flagged items the user may override one by
+ * one), `flagged` holds what the verifier flagged (shown for review, never
  * decidable, never executed).
  *
  * The module is pure on purpose — no API client, no native runtime — so
  * the card and its rules can be exercised in a plain Node test.
  */
 
-/** Why the deterministic safeguards flagged an item (step 3). */
-export type ApprovalBatchFlagReason = 'target_not_in_research' | 'duplicate_target';
+import type { ProposalFlag, ProposalFlagCode } from '@agent/shared';
+
+/** The typed flags on an item (Phase 3C, A2). */
+export type ApprovalBatchFlag = ProposalFlag;
+
+/**
+ * The flags the deterministic safeguards raise — the ones the user may
+ * override item by item.
+ */
+export type ApprovalBatchFlagReason = Extract<
+  ProposalFlagCode,
+  'target_not_in_research' | 'duplicate_target'
+>;
 
 /** The status of one batch item, as the server computed it (TTL included). */
 export type ApprovalBatchItemStatus = 'pending' | 'approved' | 'denied' | 'expired';
@@ -33,8 +44,12 @@ export type ApprovalBatchItem = {
   expires_at: string | null;
   /** The outbound target(s) the server extracted from the args. */
   targets: string[];
-  /** Set when the deterministic safeguards flagged this item. */
-  flagReason?: ApprovalBatchFlagReason;
+  /**
+   * The typed flags on this item (Phase 3C, A2). Empty for a clean item.
+   * The card never parses a flag out of the rationale — the server sends
+   * the codes.
+   */
+  flags: ApprovalBatchFlag[];
 };
 
 /** The card's whole batch. */
@@ -74,7 +89,7 @@ export type ApprovalBatchDecisionRequest = {
 
 /**
  * What "approve all" would approve right now: the clean items that are
- * still pending. Provenance-flagged items are excluded (they need the
+ * still pending. Deterministically flagged items are excluded (they need the
  * user's explicit per-item override) and so are items that already have a
  * decision. The server recomputes the same two numbers from the stored
  * rows and rejects a mismatch — this is the client's half of that check.
@@ -84,7 +99,7 @@ export function approveAllScope(batch: ApprovalBatchView): {
   distinctTargets: number;
   recipients: string[];
 } {
-  const clean = batch.items.filter((item) => !item.flagReason && item.status === 'pending');
+  const clean = batch.items.filter((item) => item.flags.length === 0 && item.status === 'pending');
   const recipients: string[] = [];
   for (const item of clean) {
     for (const target of item.targets) {
@@ -92,4 +107,17 @@ export function approveAllScope(batch: ApprovalBatchView): {
     }
   }
   return { count: clean.length, distinctTargets: recipients.length, recipients };
+}
+
+/**
+ * The deterministic flag of an item — the one the user may override item by
+ * item. `verifier_flagged` is not one: that item is never decidable.
+ */
+export function overridableFlagOf(item: ApprovalBatchItem): ApprovalBatchFlagReason | null {
+  for (const flag of item.flags) {
+    if (flag.code === 'target_not_in_research' || flag.code === 'duplicate_target') {
+      return flag.code;
+    }
+  }
+  return null;
 }

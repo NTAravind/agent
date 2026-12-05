@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { ProposalFlagSchema } from "./work-tasks";
+
 /** Agent entity + runs and their timeline events. */
 
 // --- Agent -----------------------------------------------------------------
@@ -237,6 +239,14 @@ export const ApprovalSchema = z.object({
    * FALSE for approvals raised outside a batch.
    */
   flagged: z.boolean().optional(),
+  /**
+   * The typed flags on this item (Phase 3C, A2) — the source of truth for
+   * *why* an item is held back. `target_not_in_research` and
+   * `duplicate_target` are the user's per-item override;
+   * `verifier_flagged` is never decidable. Absent on rows written before
+   * the field existed.
+   */
+  flags: z.array(ProposalFlagSchema).max(8).optional(),
   created_at: z.string(),
   expires_at: z.string().nullable(),
 });

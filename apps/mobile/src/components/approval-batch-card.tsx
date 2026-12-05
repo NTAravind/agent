@@ -5,6 +5,7 @@ import { SymbolIcon } from '@/components/symbol-icon';
 import { InlineError, PillButton } from '@/components/design-system';
 import {
   approveAllScope,
+  overridableFlagOf,
   type ApprovalBatchDecisionRequest,
   type ApprovalBatchFlagReason,
   type ApprovalBatchItem,
@@ -25,10 +26,9 @@ import { colors, radius, space, typography } from '@/theme';
  * state it renders. That keeps every rule (what approve-all covers, what
  * the confirm says, what a flag means) testable without a device.
  *
- * - **per item** — approve or deny one item; a flagged item the
- *   deterministic safeguards marked (provenance) can still be approved
- *   here: that is the user's explicit override. A verifier-flagged item
- *   is shown, never decidable;
+ * - **per item** — approve or deny one item; an item the deterministic
+ *   safeguards marked can still be approved here: that is the user's
+ *   explicit override. A verifier-flagged item is shown, never decidable;
  * - **approve all** — one request for every clean item still waiting. The
  *   user first sees what it means ("3 actions to 2 recipients"), because
  *   the server checks those numbers against the stored rows;
@@ -36,9 +36,6 @@ import { colors, radius, space, typography } from '@/theme';
  *   batch with nothing left to decide says that instead of pretending to
  *   wait.
  */
-
-/** The trailing marker the server writes for a deterministic flag. */
-const FLAG_MARKER = /\s\[flag:(target_not_in_research|duplicate_target)\]\s*$/;
 
 /** What each deterministic flag means, in the user's words. */
 const FLAG_LABEL: Record<ApprovalBatchFlagReason, string> = {
@@ -53,13 +50,6 @@ const STATUS_LABEL: Record<ApprovalBatchItem['status'], string> = {
   denied: 'Denied',
   expired: 'Expired — nothing was sent',
 };
-
-/** The rationale without the server's flag marker. */
-function rationaleOf(item: ApprovalBatchItem): string | null {
-  if (!item.rationale) return null;
-  const stripped = item.rationale.replace(FLAG_MARKER, '').trim();
-  return stripped || null;
-}
 
 /** How one item is named in the UI and in the button labels. */
 function itemLabel(item: ApprovalBatchItem): string {
@@ -152,16 +142,16 @@ export function ApprovalBatchCard({
                 ) : null}
               </View>
 
-              {rationaleOf(item) ? (
+              {item.rationale ? (
                 <Text style={styles.itemRationale} numberOfLines={3}>
-                  {rationaleOf(item)}
+                  {item.rationale}
                 </Text>
               ) : null}
 
-              {item.flagReason ? (
+              {overridableFlagOf(item) ? (
                 <View style={styles.flagRow}>
                   <SymbolIcon icon={ShieldAlert} size={13} color={colors.danger} strokeWidth={1.75} />
-                  <Text style={styles.flagText}>{FLAG_LABEL[item.flagReason]}</Text>
+                  <Text style={styles.flagText}>{FLAG_LABEL[overridableFlagOf(item)!]}</Text>
                 </View>
               ) : null}
 
@@ -250,9 +240,9 @@ export function ApprovalBatchCard({
                   {item.targets.join(', ')}
                 </Text>
               ) : null}
-              {rationaleOf(item) ? (
+              {item.rationale ? (
                 <Text style={styles.flaggedRationale} numberOfLines={2}>
-                  {rationaleOf(item)}
+                  {item.rationale}
                 </Text>
               ) : null}
             </View>

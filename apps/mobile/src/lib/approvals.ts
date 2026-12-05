@@ -14,6 +14,7 @@ import type {
 
 export type {
   ApprovalBatchDecisionRequest,
+  ApprovalBatchFlag,
   ApprovalBatchFlagReason,
   ApprovalBatchItem,
   ApprovalBatchItemStatus,

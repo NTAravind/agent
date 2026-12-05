@@ -14,7 +14,7 @@ import { pressWithLabel, resetRecordedPresses } from '../../../scripts/test-stub
  * The approval batch card (Phase 3B follow-up, step 4).
  *
  * The fixture is a real `GET /api/approvals/batch/:batchId` payload: three
- * decidable items (one of them provenance-flagged) and one item the
+ * decidable items (one of them deterministically flagged) and one item the
  * verifier flagged. The card renders the stored rows and every decision
  * leaves it as exactly one request.
  */
@@ -41,6 +41,7 @@ const BATCH: ApprovalBatchView = {
       status: 'pending',
       expires_at: '2026-12-04T10:00:00.000Z',
       targets: ['alice@example.com'],
+      flags: [],
     },
     {
       id: 'item-2',
@@ -51,18 +52,18 @@ const BATCH: ApprovalBatchView = {
       status: 'pending',
       expires_at: '2026-12-04T10:00:00.000Z',
       targets: ['bob@example.com'],
+      flags: [],
     },
     {
       id: 'item-3',
       tool: 'send_email',
       args: { to: 'stranger@example.com', subject: 'Hello' },
       args_digest: 'digest-3',
-      rationale:
-        'Send the outreach email the user asked for [flag:target_not_in_research]',
+      rationale: 'Send the outreach email the user asked for',
       status: 'pending',
       expires_at: '2026-12-04T10:00:00.000Z',
       targets: ['stranger@example.com'],
-      flagReason: 'target_not_in_research',
+      flags: [{ code: 'target_not_in_research' }],
     },
   ],
   flagged: [
@@ -75,6 +76,7 @@ const BATCH: ApprovalBatchView = {
       status: 'pending',
       expires_at: '2026-12-04T10:00:00.000Z',
       targets: ['mallory@example.com'],
+      flags: [{ code: 'verifier_flagged' }],
     },
   ],
 };
@@ -103,8 +105,8 @@ describe('the approval batch card', () => {
     assert.match(markup, /stranger@example\.com/);
     assert.match(markup, /Send the outreach email the user asked for/);
 
-    // The provenance flag reads as a reason, and the server's marker is
-    // not shown raw.
+    // The deterministic flag reads as a reason — the card never parses a
+    // marker out of the rationale.
     assert.match(markup, /Recipient not found in the research/);
     assert.doesNotMatch(markup, /\[flag:/);
 
@@ -135,7 +137,7 @@ describe('the approval batch card', () => {
     });
   });
 
-  it('lets the user override a provenance flag item by item', () => {
+  it('lets the user override a deterministically flagged item item by item', () => {
     const { decisions } = render();
 
     pressWithLabel('Approve send_email to stranger@example.com').onPress?.();

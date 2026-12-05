@@ -191,6 +191,45 @@ export const WorkTaskCreateSchema = z
 export type WorkTaskCreate = z.infer<typeof WorkTaskCreateSchema>;
 
 /**
+ * A typed flag on a proposal or an approval row (Phase 3C, A2).
+ *
+ * A flag says **why** an item is held back. The codes are closed — the
+ * server, the card and the app agree on the vocabulary, so nothing has to
+ * be parsed out of free text:
+ *
+ * - `target_not_in_research` — the deterministic safeguards found the
+ *   target nowhere in the raw tool output the round observed (A1). The user
+ *   may still approve it item by item: that is their override.
+ * - `duplicate_target` — another proposal of the same round carries the same
+ *   target. Same override rule.
+ * - `verifier_flagged` — the round's verifier flagged the proposal. Shown
+ *   for review, **never** decidable, never executed.
+ *
+ * `detail` is optional free text for the server's own explanation (never
+ * model text, never a second source of truth).
+ */
+export const ProposalFlagCodeSchema = z.enum([
+  "target_not_in_research",
+  "duplicate_target",
+  "verifier_flagged",
+]);
+export type ProposalFlagCode = z.infer<typeof ProposalFlagCodeSchema>;
+
+export const ProposalFlagSchema = z.object({
+  code: ProposalFlagCodeSchema,
+  detail: z.string().max(200).optional(),
+});
+export type ProposalFlag = z.infer<typeof ProposalFlagSchema>;
+
+/**
+ * The flags of one proposal or row. A malformed list is read as "no flags"
+ * rather than dropping the whole record — a row with an unknown code must
+ * still be shown to the user.
+ */
+export const ProposalFlagsSchema = z.array(ProposalFlagSchema).max(8).catch([]);
+export type ProposalFlags = z.infer<typeof ProposalFlagsSchema>;
+
+/**
  * A sensitive action a child run proposes instead of executing.
  *
  * A child never runs a sensitive external action itself: it returns the
@@ -216,6 +255,12 @@ export const ProposedActionSchema = z.object({
   child_task_id: z.string().min(1).nullable().default(null),
   /** The child run that proposed it — the attempt whose ideas these are. */
   child_run_id: z.string().min(1).default(""),
+  /**
+   * The typed flags on this proposal (Phase 3C, A2). Empty when nothing
+   * flagged it — the field is the source of truth, never a marker hidden in
+   * the rationale. Absent on a proposal recorded before the field existed.
+   */
+  flags: ProposalFlagsSchema.optional(),
 });
 export type ProposedAction = z.infer<typeof ProposedActionSchema>;
 
