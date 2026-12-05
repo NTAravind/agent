@@ -224,6 +224,9 @@ export type AgentAttachment = {
     description: string;
     riskLevel: 'low' | 'medium' | 'high';
     approvalRequired: boolean;
+    /** Why the tool does (or does not) need an approval (Phase 3C, Part C). */
+    approvalBasis?: string;
+    approvalReason?: string;
     enabled: boolean;
     hasPermissionRow: boolean;
   }[];
@@ -266,6 +269,9 @@ export type ToolPermission = {
   riskLevel: 'low' | 'medium' | 'high';
   enabled: boolean;
   approvalRequired: boolean;
+  /** Why the tool does (or does not) need an approval (Phase 3C, Part C). */
+  approvalBasis?: string;
+  approvalReason?: string;
   hasPermissionRow: boolean;
 };
 
@@ -276,7 +282,7 @@ export async function fetchAgentToolPermissions(agentId: string): Promise<ToolPe
 
 export async function updateToolPermissions(
   agentId: string,
-  permissions: { mcpToolId: string; enabled: boolean; approvalRequired: boolean }[],
+  permissions: { mcpToolId: string; enabled: boolean; approvalRequired?: boolean }[],
 ): Promise<void> {
   await call(`/api/mcp/agents/${agentId}/tools`, {
     method: 'PUT',

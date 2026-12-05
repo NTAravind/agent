@@ -65,6 +65,8 @@ function loadedTool(overrides: Partial<LoadedMcpTool> = {}): LoadedMcpTool {
     },
     riskLevel: "high",
     approvalRequired: true,
+    approvalBasis: "high-risk",
+    approvalReason: "high-risk tool — always needs approval",
     ...overrides,
   };
 }

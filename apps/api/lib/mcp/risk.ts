@@ -75,6 +75,34 @@ export function classifyToolRisk(input: {
   return { riskLevel: "medium", approvalRequired: true };
 }
 
+/**
+ * Reads a tool's annotations — from a remote server or from the cached
+ * jsonb — back into the typed shape.
+ *
+ * The input is untrusted in both cases: only the known boolean hints and a
+ * short title survive, everything else is dropped. A missing annotation is
+ * simply `null` — never "read-only".
+ */
+export function parseToolAnnotations(raw: unknown): ToolAnnotations | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const source = raw as Record<string, unknown>;
+  const annotations: ToolAnnotations = {};
+  if (typeof source.readOnlyHint === "boolean") annotations.readOnlyHint = source.readOnlyHint;
+  if (typeof source.destructiveHint === "boolean") {
+    annotations.destructiveHint = source.destructiveHint;
+  }
+  if (typeof source.idempotentHint === "boolean") {
+    annotations.idempotentHint = source.idempotentHint;
+  }
+  if (typeof source.openWorldHint === "boolean") {
+    annotations.openWorldHint = source.openWorldHint;
+  }
+  if (typeof source.title === "string") {
+    annotations.title = source.title.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 200);
+  }
+  return Object.keys(annotations).length > 0 ? annotations : null;
+}
+
 /** Strips control chars and caps an untrusted description. */
 export function sanitizeDescription(raw: unknown): string {
   const text = typeof raw === "string" ? raw : "";

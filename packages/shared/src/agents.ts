@@ -135,6 +135,12 @@ export const RunEventTypeSchema = z.enum([
    * only — it is what makes a retry after a crash run the tool at most once.
    */
   "tool_effect",
+  /**
+   * A tool ran without a human decision (Phase 3C, Part C): an MCP read the
+   * server could vouch for. The payload says which basis applied — the
+   * user's own setting, or a verified read-only annotation.
+   */
+  "approval_waived",
 ]);
 
 export type RunEventType = z.infer<typeof RunEventTypeSchema>;

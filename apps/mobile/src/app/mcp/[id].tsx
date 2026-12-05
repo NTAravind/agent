@@ -346,7 +346,12 @@ export default function IntegrationDetailScreen() {
         {
           mcpToolId: tool.id,
           enabled: patch.enabled ?? tool.enabled,
-          approvalRequired: patch.approvalRequired ?? tool.approvalRequired,
+          // Only an explicit change of the approval switch is a decision
+          // about the approval (Phase 3C, Part C). Toggling "enabled" must
+          // not freeze the server's own judgement.
+          ...(typeof patch.approvalRequired === 'boolean'
+            ? { approvalRequired: patch.approvalRequired }
+            : {}),
         },
       ]);
     } catch (err) {

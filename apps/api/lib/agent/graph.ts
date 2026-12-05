@@ -1173,6 +1173,19 @@ export function makeToolNodes(deps: ToolNodesDeps): {
           ...(outcome.deduplicated ? { deduplicated: true } : {}),
           result: truncate(output, 600),
         });
+        // A read that ran without a human decision is recorded — and so is
+        // the reason (Phase 3C, Part C): the user's own setting for this
+        // tool, or a verified server's read-only annotation. A de-duplicated
+        // call did not run again, so it records nothing new.
+        const mcpEntry = mcp?.handles(call.name) ? mcp.tools.get(call.name) : undefined;
+        if (mcpEntry && !mcpEntry.approvalRequired && !outcome.deduplicated) {
+          await appendRunEvent(runId, "approval_waived", {
+            tool: call.name,
+            server: mcpEntry.serverSlug,
+            basis: mcpEntry.approvalBasis,
+            reason: mcpEntry.approvalReason,
+          });
+        }
         const cap = TOOL_LOG_CAPS[call.name] ?? 500;
         toolLog.push(`→ ${call.name}(${truncate(call.args, 120)}) = ${truncate(output, cap)}`);
 

@@ -7,9 +7,11 @@ import { validateEndpoint } from "@/lib/mcp/security/validate-endpoint";
 import {
   classifyToolRisk,
   MAX_TOOL_SCHEMA_BYTES,
+  parseToolAnnotations,
   sanitizeDescription,
   type ToolAnnotations,
 } from "@/lib/mcp/risk";
+import { decideMcpApproval } from "@/lib/mcp/approval-default";
 
 /**
  * MCP handshake + tool discovery (Phase 6 plan §6.5).
@@ -32,6 +34,13 @@ export type DiscoveredTool = {
   inputSchema: Record<string, unknown>;
   riskLevel: "low" | "medium" | "high";
   approvalRequiredDefault: boolean;
+  /**
+   * The server's annotations, sanitized (Phase 3C, Part C). Persisted so a
+   * later run can re-derive the classifier's verdict without asking the
+   * server again — and so the trusted read-only signal has something to
+   * point at. Untrusted: a claim, never a decision.
+   */
+  annotations: ToolAnnotations | null;
   schemaHash: string;
 };
 
@@ -93,7 +102,7 @@ function normalizeTool(raw: RawMcpTool): DiscoveredTool | null {
     }
   }
 
-  const annotations = (raw.annotations ?? null) as ToolAnnotations | null;
+  const annotations = parseToolAnnotations(raw.annotations);
   const { riskLevel, approvalRequired } = classifyToolRisk({
     name: externalToolId,
     description,
@@ -107,6 +116,7 @@ function normalizeTool(raw: RawMcpTool): DiscoveredTool | null {
     inputSchema,
     riskLevel,
     approvalRequiredDefault: approvalRequired,
+    annotations,
     schemaHash: hashSchema(inputSchema),
   };
 }
@@ -192,6 +202,16 @@ export async function syncServerTools(
     throw new Error(`Could not read cached tools: ${existingError.message}`);
   }
 
+  // Whether the server is on the verified catalog (Phase 3C, Part C). Only a
+  // verified server's read-only annotation may lower the approval default.
+  const { data: server } = await supabaseAdmin()
+    .from("mcp_servers")
+    .select("is_verified")
+    .eq("id", serverId)
+    .maybeSingle();
+  const serverVerified =
+    (server as { is_verified?: boolean } | null)?.is_verified === true;
+
   const byExternalId = new Map(
     (existing ?? []).map((row) => [row.external_tool_id as string, row]),
   );
@@ -207,6 +227,20 @@ export async function syncServerTools(
     if (!prior) added += 1;
     else if (prior.schema_hash !== tool.schemaHash || !prior.enabled) updated += 1;
 
+    // The catalog's default approval: only a verified server's read-only
+    // annotation (and the classifier agreeing low risk) may lower it. A
+    // name or a description that looks like a read never does.
+    const decision = decideMcpApproval({
+      riskLevel: tool.riskLevel,
+      userApprovalRequired: null,
+      readOnlyHint: tool.annotations?.readOnlyHint === true,
+      serverVerified,
+      classifier: {
+        riskLevel: tool.riskLevel,
+        approvalRequired: tool.approvalRequiredDefault,
+      },
+    });
+
     const { error } = await supabaseAdmin().from("mcp_tools").upsert(
       {
         mcp_server_id: serverId,
@@ -215,7 +249,8 @@ export async function syncServerTools(
         description: tool.description,
         input_schema: tool.inputSchema,
         risk_level: tool.riskLevel,
-        approval_required_default: tool.approvalRequiredDefault,
+        approval_required_default: decision.approvalRequired,
+        annotations: tool.annotations,
         enabled: true,
         schema_hash: tool.schemaHash,
         discovered_at: now,

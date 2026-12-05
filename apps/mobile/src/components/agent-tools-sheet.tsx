@@ -244,7 +244,8 @@ export function AgentToolsSheet({
         {
           mcpToolId: tool.id,
           enabled: nextEnabled,
-          approvalRequired: tool.approvalRequired,
+          // The approval is not part of this change: the server decides it
+          // unless the user says otherwise (Phase 3C, Part C).
         },
       ]);
     } catch (err) {

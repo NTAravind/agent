@@ -4,6 +4,7 @@ import { jsonSchema, tool, type Tool } from "ai";
 
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { readCredentials, type ConnectionRow } from "@/lib/mcp/connections";
+import { resolveMcpToolApproval, type ApprovalBasis } from "@/lib/mcp/approval-default";
 import { executeComposioTool } from "@/lib/mcp/providers/composio";
 import { executeDirectTool } from "@/lib/mcp/providers/direct-remote";
 import type { ServerRow } from "@/lib/mcp/registry";
@@ -38,6 +39,13 @@ export type LoadedMcpTool = {
   inputSchema: Record<string, unknown>;
   riskLevel: "low" | "medium" | "high";
   approvalRequired: boolean;
+  /**
+   * Why the tool does (or does not) need an approval (Phase 3C, Part C).
+   * The run timeline records it when a read runs without a decision.
+   */
+  approvalBasis: ApprovalBasis;
+  /** One sentence — the "why" behind `approvalBasis`. */
+  approvalReason: string;
 };
 
 /** Everything the graph needs to expose + gate + execute MCP tools. */
@@ -74,6 +82,8 @@ type PermissionRow = {
   mcp_tool_id: string;
   enabled: boolean;
   approval_required: boolean;
+  /** The user's explicit decision (null = no choice). */
+  approval_override: boolean | null;
   risk_level: string;
 };
 
@@ -127,7 +137,7 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
   const serverIds = [...connectionByServer.keys()];
   const { data: servers, error: serverError } = await admin
     .from("mcp_servers")
-    .select("id, slug, name, provider, endpoint, enabled")
+    .select("id, slug, name, provider, endpoint, enabled, is_verified")
     .in("id", serverIds)
     .eq("enabled", true);
   if (serverError || !servers?.length) return empty;
@@ -137,7 +147,7 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
   const { data: toolRows, error: toolError } = await admin
     .from("mcp_tools")
     .select(
-      "id, mcp_server_id, external_tool_id, name, description, input_schema, risk_level, approval_required_default, enabled",
+      "id, mcp_server_id, external_tool_id, name, description, input_schema, risk_level, approval_required_default, annotations, enabled",
     )
     .in("mcp_server_id", serverIds)
     .eq("enabled", true);
@@ -147,7 +157,7 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
   const toolIds = (toolRows as Array<{ id: string }>).map((row) => row.id);
   const { data: permissionRows } = await admin
     .from("agent_mcp_tool_permissions")
-    .select("mcp_tool_id, enabled, approval_required, risk_level")
+    .select("mcp_tool_id, enabled, approval_required, approval_override, risk_level")
     .eq("agent_id", agentId)
     .in("mcp_tool_id", toolIds);
 
@@ -169,6 +179,7 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
     input_schema: Record<string, unknown>;
     risk_level: "low" | "medium" | "high";
     approval_required_default: boolean;
+    annotations: unknown;
   }>) {
     const permission = permissions.get(row.id);
     if (permission && !permission.enabled) continue;
@@ -177,16 +188,26 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
     const connection = connectionByServer.get(row.mcp_server_id);
     if (!server || !connection) continue;
 
-    // risk_level = high can never disable approval (API-enforced, re-checked here).
-    const effectiveRisk = permission?.risk_level ?? row.risk_level;
-    const riskLevel: "low" | "medium" | "high" =
-      effectiveRisk === "high" || row.risk_level === "high"
-        ? "high"
-        : effectiveRisk === "low"
-          ? "low"
-          : "medium";
-    const approvalRequired =
-      riskLevel === "high" ? true : (permission?.approval_required ?? row.approval_required_default);
+    // The approval decision (Phase 3C, Part C): the human's own setting
+    // wins; otherwise only a verified server's read-only annotation (and the
+    // classifier agreeing low risk) may lower the default. High risk always
+    // needs a human.
+    const approval = resolveMcpToolApproval({
+      tool: {
+        name: row.name,
+        description: row.description,
+        risk_level: row.risk_level,
+        annotations: row.annotations,
+      },
+      permission: permission
+        ? {
+            approval_override: permission.approval_override ?? null,
+            approval_required: permission.approval_required,
+            risk_level: permission.risk_level,
+          }
+        : null,
+      serverVerified: server.is_verified === true,
+    });
 
     let name = namespacedToolName(server.slug, row.external_tool_id);
     if (usedNames.has(name)) name = `${name}_${shortHash(`${server.slug}:${row.external_tool_id}`)}`.slice(0, 60);
@@ -205,8 +226,10 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
         row.input_schema && typeof row.input_schema === "object"
           ? (row.input_schema as Record<string, unknown>)
           : { type: "object", properties: {} },
-      riskLevel,
-      approvalRequired,
+      riskLevel: approval.riskLevel,
+      approvalRequired: approval.approvalRequired,
+      approvalBasis: approval.basis,
+      approvalReason: approval.reason,
     });
   }
 

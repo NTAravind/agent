@@ -1,4 +1,5 @@
 import { requireUser, toErrorResponse } from "@/lib/auth";
+import { resolveMcpToolApproval } from "@/lib/mcp/approval-default";
 import { supabaseAdmin } from "@/lib/supabase/server";
 
 /**
@@ -8,6 +9,11 @@ import { supabaseAdmin } from "@/lib/supabase/server";
  *
  * `risk_level = high` can NEVER have approval disabled (API-enforced; the
  * loader re-checks). Updating a tool the agent hasn't attached is rejected.
+ *
+ * The GET shows the **effective** approval for this agent: the user's own
+ * setting wins; without one, only a verified server's read-only annotation
+ * (plus the risk classifier) may lower the default. The `approvalBasis` says
+ * which rule decided.
  */
 
 async function assertAgentOwned(userId: string, agentId: string): Promise<boolean> {
@@ -55,13 +61,13 @@ export async function GET(request: Request, ctx: { params: Promise<{ agentId: st
     const serverIds = connections.map((row) => row.mcp_server_id as string);
     const { data: servers } = await admin
       .from("mcp_servers")
-      .select("id, slug, name")
+      .select("id, slug, name, is_verified")
       .in("id", serverIds);
 
     const { data: tools } = await admin
       .from("mcp_tools")
       .select(
-        "id, mcp_server_id, external_tool_id, name, description, risk_level, approval_required_default, enabled",
+        "id, mcp_server_id, external_tool_id, name, description, risk_level, approval_required_default, annotations, enabled",
       )
       .in("mcp_server_id", serverIds)
       .eq("enabled", true)
@@ -70,7 +76,7 @@ export async function GET(request: Request, ctx: { params: Promise<{ agentId: st
 
     const { data: permissions } = await admin
       .from("agent_mcp_tool_permissions")
-      .select("mcp_tool_id, enabled, approval_required, risk_level")
+      .select("mcp_tool_id, enabled, approval_required, approval_override, risk_level")
       .eq("agent_id", agentId)
       .in(
         "mcp_tool_id",
@@ -82,8 +88,24 @@ export async function GET(request: Request, ctx: { params: Promise<{ agentId: st
 
     const result = tools.map((tool) => {
       const permission = byTool.get(tool.id as string);
-      const riskLevel =
-        (permission?.risk_level as string | undefined) ?? (tool.risk_level as string);
+      const server = serverById.get(tool.mcp_server_id as string);
+      // The effective decision for this agent (Phase 3C, Part C).
+      const approval = resolveMcpToolApproval({
+        tool: {
+          name: tool.name as string,
+          description: tool.description as string,
+          risk_level: tool.risk_level as string,
+          annotations: tool.annotations,
+        },
+        permission: permission
+          ? {
+              approval_override: (permission.approval_override as boolean | null) ?? null,
+              approval_required: (permission.approval_required as boolean | null) ?? null,
+              risk_level: (permission.risk_level as string | null) ?? null,
+            }
+          : null,
+        serverVerified: (server?.is_verified as boolean | undefined) === true,
+      });
       return {
         mcpToolId: tool.id as string,
         serverId: tool.mcp_server_id as string,
@@ -92,14 +114,11 @@ export async function GET(request: Request, ctx: { params: Promise<{ agentId: st
         name: tool.name as string,
         externalToolId: tool.external_tool_id as string,
         description: tool.description as string,
-        riskLevel,
+        riskLevel: approval.riskLevel,
         enabled: permission ? Boolean(permission.enabled) : true,
-        approvalRequired:
-          riskLevel === "high"
-            ? true
-            : (permission
-                ? Boolean(permission.approval_required)
-                : Boolean(tool.approval_required_default)),
+        approvalRequired: approval.approvalRequired,
+        approvalBasis: approval.basis,
+        approvalReason: approval.reason,
         hasPermissionRow: Boolean(permission),
       };
     });
@@ -113,7 +132,12 @@ export async function GET(request: Request, ctx: { params: Promise<{ agentId: st
 type PermissionUpdate = {
   mcpToolId: string;
   enabled: boolean;
-  approvalRequired: boolean;
+  /**
+   * The user's decision about the approval. **Omitted** = "I did not touch
+   * the approval" — the row keeps whatever the user decided before (and a
+   * new row gets no decision at all, so the server may still decide).
+   */
+  approvalRequired?: boolean;
 };
 
 export async function PUT(request: Request, ctx: { params: Promise<{ agentId: string }> }) {
@@ -150,13 +174,14 @@ export async function PUT(request: Request, ctx: { params: Promise<{ agentId: st
         !permission ||
         typeof permission.mcpToolId !== "string" ||
         typeof permission.enabled !== "boolean" ||
-        typeof permission.approvalRequired !== "boolean"
+        (permission.approvalRequired !== undefined &&
+          typeof permission.approvalRequired !== "boolean")
       ) {
         return Response.json(
           {
             error: {
               code: "bad_request",
-              message: "Each permission needs mcpToolId, enabled and approvalRequired.",
+              message: "Each permission needs mcpToolId, enabled and (optional) approvalRequired.",
             },
           },
           { status: 400 },
@@ -203,7 +228,24 @@ export async function PUT(request: Request, ctx: { params: Promise<{ agentId: st
 
       // High risk can never disable approval.
       const riskLevel = (tool.risk_level as string) ?? "medium";
-      const approvalRequired = riskLevel === "high" ? true : permission.approvalRequired;
+      const userDecided = typeof permission.approvalRequired === "boolean";
+      const approvalRequired =
+        riskLevel === "high" ? true : (permission.approvalRequired ?? true);
+
+      // The user's explicit decision (`approval_override`) is kept apart from
+      // the row's stored value: a row seeded from the catalog default is not
+      // a decision, and must not freeze the server's own judgement.
+      const { data: existing } = await admin
+        .from("agent_mcp_tool_permissions")
+        .select("approval_override, approval_required")
+        .eq("agent_id", agentId)
+        .eq("mcp_tool_id", permission.mcpToolId)
+        .maybeSingle();
+      const approvalOverride = userDecided
+        ? riskLevel === "high"
+          ? true
+          : (permission.approvalRequired as boolean)
+        : ((existing?.approval_override as boolean | null) ?? null);
 
       const { error } = await admin.from("agent_mcp_tool_permissions").upsert(
         {
@@ -211,6 +253,7 @@ export async function PUT(request: Request, ctx: { params: Promise<{ agentId: st
           mcp_tool_id: permission.mcpToolId,
           enabled: permission.enabled,
           approval_required: approvalRequired,
+          approval_override: approvalOverride,
           risk_level: riskLevel,
         },
         { onConflict: "agent_id,mcp_tool_id" },

@@ -3,7 +3,7 @@ import { Spinner } from 'heroui-native';
 import { Alert as RNAlert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Wrench, XCircle } from 'lucide-react-native';
+import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, ShieldCheck, Wrench, XCircle } from 'lucide-react-native';
 import { SymbolIcon } from '@/components/symbol-icon';
 import { DEFAULT_AGENT_AVATAR, type Approval, type RunEvent } from '@agent/shared';
 
@@ -577,6 +577,24 @@ function EventRow({ event }: { event: RunEvent }) {
         <Text style={{ fontSize: 12, color: colors.textTertiary }}>
           {`↳ Result received`}
         </Text>
+      </View>
+    );
+  }
+
+  if (event.type === 'approval_waived') {
+    // A read ran without a human decision (Phase 3C, Part C). The timeline
+    // says which rule applied.
+    const basis = String(payload.basis ?? '');
+    const label =
+      basis === 'verified-read-only'
+        ? 'Read without approval (verified read-only)'
+        : basis === 'user-setting'
+          ? 'Read without approval (your setting)'
+          : 'Ran without approval';
+    return (
+      <View style={{ marginLeft: space.xl, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        <SymbolIcon icon={ShieldCheck} size={12} color={colors.textTertiary} />
+        <Text style={{ fontSize: 12, color: colors.textTertiary }}>{label}</Text>
       </View>
     );
   }
