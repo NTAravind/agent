@@ -25,6 +25,10 @@ import {
   type ProposalArgSchema,
 } from "@/lib/agent/proposals";
 import {
+  isEvidenceTool,
+  observedTargetsFromResult,
+} from "@/lib/agent/provenance";
+import {
   formatThreadContext,
   type ThreadContext,
 } from "@/lib/agent/thread-context";
@@ -749,6 +753,8 @@ export type ToolRoundState = {
   toolLog: string[];
   toolAllow?: string[] | null;
   proposedActions?: ProposedAction[];
+  /** The targets observed in raw tool output (Phase 3C, A1). */
+  observedTargets?: string[];
   loadedSkills?: Array<{ slug: string; body: string }>;
   groupHandoff?: GroupHandoff | null;
 };
@@ -1057,6 +1063,14 @@ export function makeToolNodes(deps: ToolNodesDeps): {
     let groupHandoff: GroupHandoff | null = null;
     const newlyLoaded: Array<{ slug: string; body: string }> = [];
     const ledger = effectLedger(runId);
+    /**
+     * The targets this round observed in **raw tool output** (Phase 3C,
+     * A1): only the candidates extracted from the tools that fetched
+     * external data — never a page body, never model text. They become the
+     * provenance corpus the batch safeguards check a proposal's target
+     * against.
+     */
+    const observedTargets: string[] = [];
 
     for (const [callIndex, call] of state.pendingCalls.entries()) {
       try {
@@ -1082,6 +1096,17 @@ export function makeToolNodes(deps: ToolNodesDeps): {
           consume,
         });
         const output = outcome.output;
+        // The evidence for the provenance check: the candidates in the raw
+        // output of a tool that fetched external data.
+        if (
+          isEvidenceTool(call.name, {
+            mcpReadOnly: (name) => Boolean(mcp?.handles(name)) && !mcp?.requiresApproval(name),
+          })
+        ) {
+          for (const target of observedTargetsFromResult(call.name, output)) {
+            if (!observedTargets.includes(target)) observedTargets.push(target);
+          }
+        }
         if (isGroupTool(call.name)) {
           const groupOutput = output as
             | { handoff?: GroupHandoff; tokensUsed?: number }
@@ -1159,6 +1184,7 @@ export function makeToolNodes(deps: ToolNodesDeps): {
       ...(groupHandoff ? { groupHandoff } : {}),
       ...(narrowed ? { toolAllow } : {}),
       ...(newlyLoaded.length > 0 ? { loadedSkills: newlyLoaded } : {}),
+      ...(observedTargets.length > 0 ? { observedTargets } : {}),
     };
   };
 
@@ -1199,11 +1225,17 @@ async function finalizeRun(
     // point, so only a child's final successful attempt counts. Best-effort:
     // a storage failure must not fail a run that already has its answer
     // (the caller logs `proposal_store_failed` through the event below).
-    if (finalState.proposedActions.length > 0) {
+    //
+    // Phase 3C, A1: the **observed targets** travel with them — the
+    // candidates this attempt extracted from raw tool output. A child that
+    // fetched a page without proposing anything still stores its targets:
+    // the evidence belongs to the round.
+    if (finalState.proposedActions.length > 0 || finalState.observedTargets.length > 0) {
       try {
         const stored = await storeProposedActions({
           runId,
           proposals: finalState.proposedActions,
+          observedTargets: finalState.observedTargets,
         });
         if (stored.duplicates > 0 || stored.overCap > 0) {
           await appendRunEvent(runId, "error", {

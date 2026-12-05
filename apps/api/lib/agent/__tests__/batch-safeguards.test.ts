@@ -14,9 +14,9 @@ import {
   distinctTargetCount,
   extractTargets,
   filterBatchProposals,
-  flagReasonMarker,
   MAX_BATCH_ITEMS,
-  parseFlagReason,
+  parseLegacyFlagMarker,
+  stripLegacyFlagMarker,
   validateProposalArgs,
 } from "@/lib/agent/batch-safeguards";
 
@@ -54,7 +54,7 @@ function proposal(
 }
 
 /** A fake batch store: proposals in, one insert recorded. */
-function fakeStore(proposals: ProposedAction[]) {
+function fakeStore(proposals: ProposedAction[], observedTargets: string[] = []) {
   const inserts: BatchRowInsert[][] = [];
   const store: ApprovalBatchStore = {
     findRunBatch: async () => [],
@@ -62,6 +62,7 @@ function fakeStore(proposals: ProposedAction[]) {
       inserts.push(batch);
     },
     loadScopeProposals: async () => proposals,
+    loadScopeTargets: async () => observedTargets,
   };
   return { store, inserts };
 }
@@ -109,26 +110,35 @@ describe("target extraction (step 3)", () => {
   });
 });
 
-describe("flag reason markers (step 3)", () => {
-  it("round-trips a marker through the row's reason", () => {
+describe("the legacy flag marker (step 3, read-only since Phase 3C)", () => {
+  it("reads a marker written under the old convention", () => {
     assert.equal(
-      parseFlagReason(`Send it${flagReasonMarker("target_not_in_research")}`),
+      parseLegacyFlagMarker("Send it [flag:target_not_in_research]"),
       "target_not_in_research",
     );
     assert.equal(
-      parseFlagReason(`Send it${flagReasonMarker("duplicate_target")}`),
+      parseLegacyFlagMarker("Send it [flag:duplicate_target]"),
       "duplicate_target",
     );
     // A reason that is only the marker (no rationale) still parses.
-    assert.equal(parseFlagReason(flagReasonMarker("duplicate_target")), "duplicate_target");
+    assert.equal(parseLegacyFlagMarker(" [flag:duplicate_target]"), "duplicate_target");
   });
 
   it("reads a plain or verify reason as not-safeguards-flagged", () => {
-    assert.equal(parseFlagReason("Send the outreach email the user asked for"), null);
-    assert.equal(parseFlagReason(null), null);
-    assert.equal(parseFlagReason(undefined), null);
+    assert.equal(parseLegacyFlagMarker("Send the outreach email the user asked for"), null);
+    assert.equal(parseLegacyFlagMarker(null), null);
+    assert.equal(parseLegacyFlagMarker(undefined), null);
     // A marker that is not trailing does not belong to this row.
-    assert.equal(parseFlagReason("[flag:duplicate_target] and then some text"), null);
+    assert.equal(parseLegacyFlagMarker("[flag:duplicate_target] and then some text"), null);
+  });
+
+  it("strips the marker from the rationale the card shows", () => {
+    assert.equal(
+      stripLegacyFlagMarker("Send it [flag:duplicate_target]"),
+      "Send it",
+    );
+    assert.equal(stripLegacyFlagMarker("Send it"), "Send it");
+    assert.equal(stripLegacyFlagMarker(null), null);
   });
 });
 
@@ -183,24 +193,24 @@ describe("schema and size validation (step 3)", () => {
 });
 
 describe("the pre-card filter (step 3)", () => {
-  it("keeps a proposal whose target appears in the recorded research", () => {
+  it("keeps a proposal whose target the round observed", () => {
     const { kept, dropped } = filterBatchProposals({
       proposals: [proposal("send_email", { to: "alice@example.com", subject: "Hi" })],
-      corpus: ["Found alice@example.com in the directory."],
+      observedTargets: ["alice@example.com"],
     });
 
     assert.equal(dropped.length, 0);
     assert.equal(kept.length, 1);
-    assert.equal(kept[0].flagReason, undefined);
+    assert.deepEqual(kept[0].flags, []);
   });
 
-  it("flags a target that appears nowhere in the research", () => {
+  it("flags a target the round never observed", () => {
     const { kept } = filterBatchProposals({
       proposals: [proposal("send_email", { to: "stranger@example.com" })],
-      corpus: ["Contacted bob@example.com about the order."],
+      observedTargets: ["bob@example.com"],
     });
 
-    assert.equal(kept[0].flagReason, "target_not_in_research");
+    assert.deepEqual(kept[0].flags, [{ code: "target_not_in_research" }]);
   });
 
   it("flags against an empty corpus too — omitting evidence is not a pass", () => {
@@ -208,16 +218,16 @@ describe("the pre-card filter (step 3)", () => {
       proposals: [proposal("send_email", { to: "stranger@example.com" })],
     });
 
-    assert.equal(kept[0].flagReason, "target_not_in_research");
+    assert.deepEqual(kept[0].flags, [{ code: "target_not_in_research" }]);
   });
 
   it("never flags a proposal with no outbound target", () => {
     const { kept } = filterBatchProposals({
       proposals: [proposal("create_task", { listId: LIST_ID, title: "Outreach" })],
-      corpus: [],
+      observedTargets: [],
     });
 
-    assert.equal(kept[0].flagReason, undefined);
+    assert.deepEqual(kept[0].flags, []);
   });
 
   it("flags every proposal that shares a target", () => {
@@ -227,12 +237,12 @@ describe("the pre-card filter (step 3)", () => {
         proposal("send_email", { to: "alice@example.com", subject: "Two" }),
         proposal("send_email", { to: "bob@example.com", subject: "Three" }),
       ],
-      corpus: ["alice@example.com and bob@example.com"],
+      observedTargets: ["alice@example.com", "bob@example.com"],
     });
 
     assert.deepEqual(
-      kept.map((entry) => entry.flagReason),
-      ["duplicate_target", "duplicate_target", undefined],
+      kept.map((entry) => entry.flags.map((flag) => flag.code)),
+      [["duplicate_target"], ["duplicate_target"], []],
       "both members of the shared-target group are flagged",
     );
   });
@@ -243,27 +253,27 @@ describe("the pre-card filter (step 3)", () => {
         proposal("send_email", { to: "ghost@example.com", subject: "One" }),
         proposal("send_email", { to: "ghost@example.com", subject: "Two" }),
       ],
-      corpus: [],
+      observedTargets: [],
     });
 
     assert.deepEqual(
-      kept.map((entry) => entry.flagReason),
-      ["target_not_in_research", "target_not_in_research"],
+      kept.map((entry) => entry.flags.map((flag) => flag.code)),
+      [["target_not_in_research"], ["target_not_in_research"]],
     );
   });
 
-  it("lets verify's verdict dominate — no marker on a verify-flagged digest", () => {
+  it("lets verify's verdict dominate — the typed flag is verifier_flagged", () => {
     const flagged = proposal("send_email", { to: "stranger@example.com" });
 
     const { kept } = filterBatchProposals({
       proposals: [flagged],
-      corpus: [],
+      observedTargets: [],
       flaggedDigests: [flagged.args_digest],
     });
 
-    assert.equal(
-      kept[0].flagReason,
-      undefined,
+    assert.deepEqual(
+      kept[0].flags,
+      [{ code: "verifier_flagged" }],
       "verify flagged it: the row stays verify-flagged, never decidable",
     );
   });
@@ -274,7 +284,7 @@ describe("the pre-card filter (step 3)", () => {
         proposal("create_task", { title: "no list" }),
         proposal("send_email", { to: "alice@example.com" }),
       ],
-      corpus: ["alice@example.com"],
+      observedTargets: ["alice@example.com"],
     });
 
     assert.equal(kept.length, 1);
@@ -288,9 +298,11 @@ describe("the pre-card filter (step 3)", () => {
     const proposals = Array.from({ length: 28 }, (_, index) =>
       proposal("send_email", { to: `user${index}@example.com`, subject: `Hi ${index}` }),
     );
-    const corpus = proposals.map((entry) => String((entry.args as { to: string }).to));
+    const observedTargets = proposals.map((entry) =>
+      String((entry.args as { to: string }).to),
+    );
 
-    const { kept, dropped } = filterBatchProposals({ proposals, corpus });
+    const { kept, dropped } = filterBatchProposals({ proposals, observedTargets });
 
     assert.equal(kept.length, MAX_BATCH_ITEMS);
     assert.deepEqual(
@@ -319,7 +331,7 @@ describe("the approve-all target count (step 3)", () => {
 });
 
 describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
-  it("writes the provenance flag into the row, marker and all", async () => {
+  it("writes the provenance flag into the row as a typed flag", async () => {
     const { store, inserts } = fakeStore([
       proposal("send_email", { to: "alice@example.com", subject: "Hi" }),
       proposal("send_email", { to: "stranger@example.com", subject: "Hi" }),
@@ -330,7 +342,7 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
       userId: USER,
       rootTaskId: ROOT_TASK,
       store,
-      corpus: ["alice@example.com"],
+      observedTargets: ["alice@example.com"],
     });
 
     assert.ok(batch.batchId);
@@ -340,12 +352,18 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
     const rows = inserts[0];
     assert.equal(rows.length, 2);
     assert.equal(rows[0].flagged, false);
+    assert.deepEqual(rows[0].flags, []);
     assert.equal(rows[0].reason, "Send the outreach email the user asked for");
     assert.equal(rows[1].flagged, true);
-    assert.match(
-      rows[1].reason ?? "",
-      /\[flag:target_not_in_research\]$/,
-      "the marker rides at the end of the row's reason",
+    assert.deepEqual(
+      rows[1].flags,
+      [{ code: "target_not_in_research" }],
+      "the typed flag is the source of truth",
+    );
+    assert.equal(
+      rows[1].reason,
+      "Send the outreach email the user asked for",
+      "the rationale carries no marker any more",
     );
 
     // The flagged row never holds the batch open, but is still counted.
@@ -354,7 +372,7 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
     assert.equal(batch.summary.decided, false);
   });
 
-  it("raises a verify-flagged row flagged with NO marker", async () => {
+  it("raises a verify-flagged row with the verifier's typed flag", async () => {
     const flagged = proposal("send_email", { to: "alice@example.com", subject: "Hi" });
     const { store, inserts } = fakeStore([flagged]);
 
@@ -363,7 +381,7 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
       userId: USER,
       rootTaskId: ROOT_TASK,
       store,
-      corpus: ["alice@example.com"],
+      observedTargets: ["alice@example.com"],
       flaggedDigests: [flagged.args_digest],
     });
 
@@ -371,7 +389,11 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
     const [row] = inserts[0];
     assert.equal(row.flagged, true);
     assert.equal(row.reason, flagged.rationale, "verify's verdict carries no marker");
-    assert.equal(parseFlagReason(row.reason), null);
+    assert.deepEqual(
+      row.flags,
+      [{ code: "verifier_flagged" }],
+      "the typed flag says why the row is flagged",
+    );
   });
 
   it("reports dropped proposals and raises nothing when all are dropped", async () => {
@@ -382,7 +404,7 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
       userId: USER,
       rootTaskId: ROOT_TASK,
       store,
-      corpus: [],
+      observedTargets: [],
     });
 
     assert.equal(batch.batchId, null);
@@ -404,7 +426,7 @@ describe("raiseApprovalBatch applies the safeguards (step 3)", () => {
       userId: USER,
       rootTaskId: ROOT_TASK,
       store,
-      corpus: ["alice@example.com"],
+      observedTargets: ["alice@example.com"],
     });
 
     assert.ok(batch.batchId);

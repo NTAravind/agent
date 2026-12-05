@@ -80,6 +80,7 @@ function fakeWorld(options: {
       throw new Error("the sweep never raises a batch");
     },
     loadScopeProposals: async () => [],
+    loadScopeTargets: async () => [],
   };
 
   const deps = {

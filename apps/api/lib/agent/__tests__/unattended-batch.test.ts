@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import type { ProposedAction } from "@agent/shared";
 
 import { approvalInputDigest } from "@/lib/approval-digest";
+import { normalizeTarget } from "@/lib/agent/targets";
 import { APPROVAL_TTL_MS } from "@/lib/approvals";
 import type {
   ApprovalBatchStore,
@@ -63,7 +64,11 @@ function makeProposals(count: number): ProposedAction[] {
 
 /** A fake batch store: proposals in, rows only if something inserts them. */
 function fakeStore(
-  options: { proposals?: ProposedAction[]; rows?: BatchApprovalRow[] } = {},
+  options: {
+    proposals?: ProposedAction[];
+    rows?: BatchApprovalRow[];
+    observedTargets?: string[];
+  } = {},
 ) {
   const inserts: BatchRowInsert[][] = [];
   let rows: BatchApprovalRow[] = options.rows ?? [];
@@ -74,6 +79,7 @@ function fakeStore(
       rows = batch as unknown as BatchApprovalRow[];
     },
     loadScopeProposals: async () => options.proposals ?? [],
+    loadScopeTargets: async () => options.observedTargets ?? [],
   };
   return { store, inserts };
 }
@@ -210,22 +216,20 @@ describe("an unattended (routine) run's round", () => {
 
   it("an interactive run still parks on its batch", async () => {
     const proposals = makeProposals(2);
-    const { store, inserts } = fakeStore({ proposals });
+    // Both targets were observed in raw tool output, so neither is
+    // provenance-flagged and the batch stays open.
+    const { store, inserts } = fakeStore({
+      proposals,
+      observedTargets: proposals
+        .map((proposal) =>
+          normalizeTarget(String((proposal.args as { to: string }).to)),
+        )
+        .filter((target): target is string => Boolean(target)),
+    });
     const { deps, parked } = fakeDeps(store); // no unattended flag
 
     await assert.rejects(
-      () =>
-        runApproveActions(
-          {
-            rootTaskId: ROOT_TASK,
-            // The round's recorded research: both targets were found in it,
-            // so neither is provenance-flagged and the batch stays open.
-            children: [
-              { answer: proposals.map((proposal) => String((proposal.args as { to: string }).to)).join(" ") },
-            ],
-          },
-          deps,
-        ),
+      () => runApproveActions({ rootTaskId: ROOT_TASK }, deps),
       (error) => /graph parked/.test(String(error)),
     );
 

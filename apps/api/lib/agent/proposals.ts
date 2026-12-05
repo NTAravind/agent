@@ -1,6 +1,7 @@
 import { ProposedActionsSchema, type ProposedAction } from "@agent/shared";
 
 import { approvalInputDigest } from "@/lib/approval-digest";
+import { MAX_CORPUS_TARGETS, MAX_TARGETS_PER_RUN } from "@/lib/agent/targets";
 import { ceilingAllows } from "@/lib/policy/tools";
 import { supabaseAdmin } from "@/lib/supabase/server";
 
@@ -282,6 +283,14 @@ export type ProposalStore = {
     scopeTaskId: string,
     excludeTaskId: string,
   ): Promise<ProposedAction[]>;
+  /**
+   * The targets the scope's children **observed** in raw tool output
+   * (Phase 3C, A1) — the provenance corpus.
+   */
+  loadScopeTargets(
+    scopeTaskId: string,
+    excludeTaskId: string,
+  ): Promise<string[]>;
   saveResult(taskId: string, result: unknown): Promise<void>;
 };
 
@@ -290,6 +299,19 @@ function proposalsOfResult(result: unknown): ProposedAction[] {
   if (!Array.isArray(actions)) return [];
   const parsed = ProposedActionsSchema.safeParse(actions);
   return parsed.success ? parsed.data : [];
+}
+
+/**
+ * The observed targets of one work task result (Phase 3C, A1). Only the
+ * normalized candidates are kept — never a page body — and the list is
+ * capped, so a task's result stays small.
+ */
+export function targetsOfResult(result: unknown): string[] {
+  const targets = (result as { observed_targets?: unknown } | null)?.observed_targets;
+  if (!Array.isArray(targets)) return [];
+  return targets
+    .filter((entry): entry is string => typeof entry === "string")
+    .slice(0, MAX_TARGETS_PER_RUN);
 }
 
 /** The Supabase-backed store (service role; the status writer is untouched). */
@@ -329,6 +351,23 @@ export const supabaseProposalStore: ProposalStore = {
     }
     return proposals;
   },
+  loadScopeTargets: async (scopeTaskId, excludeTaskId) => {
+    const { data, error } = await supabaseAdmin()
+      .from("work_tasks")
+      .select("result")
+      .eq("root_task_id", scopeTaskId)
+      .neq("id", excludeTaskId)
+      .order("created_at", { ascending: true });
+    if (error) throw new Error(`Could not read the root's observed targets: ${error.message}`);
+    const targets: string[] = [];
+    for (const row of (data ?? []) as Array<{ result: unknown }>) {
+      for (const target of targetsOfResult(row.result)) {
+        if (!targets.includes(target)) targets.push(target);
+      }
+      if (targets.length >= MAX_CORPUS_TARGETS) break;
+    }
+    return targets.slice(0, MAX_CORPUS_TARGETS);
+  },
   saveResult: async (taskId, result) => {
     const { error } = await supabaseAdmin()
       .from("work_tasks")
@@ -346,10 +385,20 @@ export const supabaseProposalStore: ProposalStore = {
  * the same child, and only the final successful attempt counts. The root's
  * already-stored proposals dedupe and cap this write, so one root task never
  * accumulates more than `MAX_PROPOSALS_PER_ROOT` distinct proposals.
+ *
+ * The **observed targets** (Phase 3C, A1) are stored next to the proposals:
+ * they are the candidates the attempt extracted from raw tool output, and
+ * the provenance corpus the lead's batch checks a proposal's target against.
+ * Only the candidates are stored — never a page body — and the list is
+ * capped. A child that observed something without proposing anything still
+ * stores its targets: the evidence belongs to the round, not to the
+ * proposals.
  */
 export async function storeProposedActions(input: {
   runId: string;
   proposals: readonly ProposedAction[];
+  /** The targets this attempt observed in raw tool output. */
+  observedTargets?: readonly string[];
   store?: ProposalStore;
 }): Promise<{
   stored: ProposedAction[];
@@ -359,6 +408,9 @@ export async function storeProposedActions(input: {
 }> {
   const store = input.store ?? supabaseProposalStore;
   const empty = { stored: [] as ProposedAction[], skipped: true, duplicates: 0, overCap: 0 };
+
+  const observedTargets = (input.observedTargets ?? []).slice(0, MAX_TARGETS_PER_RUN);
+  if (input.proposals.length === 0 && observedTargets.length === 0) return empty;
 
   const link = await store.findRunTask(input.runId);
   if (!link) return empty;
@@ -377,7 +429,11 @@ export async function storeProposedActions(input: {
     task.result && typeof task.result === "object" && !Array.isArray(task.result)
       ? (task.result as Record<string, unknown>)
       : {};
-  await store.saveResult(link.taskId, { ...current, proposed_actions: accepted });
+  await store.saveResult(link.taskId, {
+    ...current,
+    proposed_actions: accepted,
+    ...(observedTargets.length > 0 ? { observed_targets: observedTargets } : {}),
+  });
 
   return { stored: accepted, skipped: false, duplicates, overCap };
 }

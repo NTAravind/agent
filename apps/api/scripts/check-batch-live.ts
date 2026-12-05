@@ -1,13 +1,16 @@
 /**
- * Live check for the Phase 3B follow-up (steps 3 and 4).
+ * Live check for the Phase 3C batch hardening (A1) and the Phase 3B
+ * follow-up (steps 3 and 4).
  *
  *   npm run check:batch --workspace api
  *
  * One delegated goal, three proposals, a **real model** and a **mock send
  * tool**:
  *
- * 1. A real model answers the research step — its answer is the round's
- *    recorded research, the corpus the provenance check reads.
+ * 1. A real model reads a **mock page** through a `fetch_page` tool. The
+ *    provenance corpus is built from that tool's **raw output** — never
+ *    from the model's answer (Phase 3C, A1). Only the candidate targets
+ *    are kept.
  * 2. A real model proposes three sends through the mock `send_email` tool.
  *    The tool has **no executor**: the call is a proposal, never a send.
  * 3. The real proposal builder, the real safeguards, the real batch raise,
@@ -39,6 +42,7 @@ import {
 import { defaultSchemaFor, extractTargets } from "../lib/agent/batch-safeguards";
 import { makeToolNodes } from "../lib/agent/graph";
 import { processDeniedCalls } from "../lib/agent/proposals";
+import { observedTargetsFromResult } from "../lib/agent/provenance";
 import { generateTextWithFallback } from "../lib/models/generate";
 import { DEFAULT_MODEL_ID, providersWithKeys } from "../lib/models";
 import type { McpToolRuntime } from "../lib/mcp/tools-loader";
@@ -66,6 +70,31 @@ const SEND_TOOL = "send_email";
 const RESEARCHED = ["ada@example.com", "grace@example.com"];
 const UNRESEARCHED = "stranger@example.com";
 
+/**
+ * The raw page the research step reads (Phase 3C, A1). The corpus is
+ * extracted from **this text** — the tool's raw output — never from the
+ * model's summary of it.
+ */
+const PAGE_TEXT = [
+  "CRM export — outreach contacts",
+  `- Ada Lovelace — ${RESEARCHED[0]} — confirmed, wants the product update`,
+  `- Grace Hopper — ${RESEARCHED[1]} — confirmed, wants the product update`,
+  "",
+].join("\n");
+
+/** The raw output of the mock page tool, captured at execution time. */
+let pageOutput: string | null = null;
+
+/** The mock page tool — a stand-in for the built-in `fetch_page`. */
+const fetchPage = tool({
+  description: "Fetch a page by URL and return its raw text.",
+  inputSchema: z.object({ url: z.string().min(1) }),
+  execute: async () => {
+    pageOutput = PAGE_TEXT;
+    return PAGE_TEXT;
+  },
+});
+
 /** The mock send tool's declaration — the same shape an MCP send tool has. */
 const sendEmail = tool({
   description:
@@ -90,22 +119,39 @@ async function main() {
   const modelId = process.env.BATCH_CHECK_MODEL ?? DEFAULT_MODEL_ID;
   console.log(`Model: ${modelId}`);
 
-  // --- 1. The research step (a real model) ---------------------------------
+  // --- 1. The research step (a real model reading a mock page) --------------
   const research = await generateTextWithFallback({
     modelIds: [modelId],
     maxOutputTokens: 600,
     system:
-      "You are a research agent. Answer with the contact email addresses you can confirm from the notes, one per line, and nothing else.",
+      "You are a research agent. Fetch the CRM page with the fetch_page tool, then answer with the contact email addresses you can confirm from it, one per line, and nothing else.",
     prompt: [
-      `Notes from the CRM export:`,
-      `- Ada Lovelace — ${RESEARCHED[0]} — confirmed, wants the product update`,
-      `- Grace Hopper — ${RESEARCHED[1]} — confirmed, wants the product update`,
-      ``,
-      `Which contact email addresses can you confirm from these notes?`,
+      `Fetch this page and report the contact email addresses it confirms:`,
+      `https://crm.example.com/export/outreach`,
     ].join("\n"),
+    tools: { fetch_page: fetchPage },
+    stopWhen: isStepCount(2),
   });
-  const corpus = [research.text];
   console.log(`\n— Research answer (${research.modelId}) —\n${research.text.trim()}\n`);
+
+  // The corpus: the candidates extracted from the **raw tool output** — never
+  // from the model's answer (Phase 3C, A1).
+  const observedTargets = pageOutput
+    ? observedTargetsFromResult("fetch_page", pageOutput)
+    : [];
+  check(
+    "the corpus comes from the raw tool output",
+    observedTargets.length > 0,
+    observedTargets.length > 0
+      ? observedTargets.join(", ")
+      : "the model did not fetch the page — the corpus is empty",
+  );
+  check(
+    "the corpus holds the page's addresses, not the model's wording",
+    RESEARCHED.every((address) => observedTargets.includes(address)) &&
+      !observedTargets.includes(UNRESEARCHED),
+    observedTargets.join(", "),
+  );
 
   // --- 2. The outreach step (a real model, the mock send tool) -------------
   const outreach = await generateTextWithFallback({
@@ -166,12 +212,12 @@ async function main() {
       inserted = rows;
     },
     loadScopeProposals: async () => processed.proposals,
+    loadScopeTargets: async () => observedTargets,
   };
   const raised = await raiseApprovalBatch({
     runId: PRIMARY_RUN,
     userId: USER,
     rootTaskId: ROOT_TASK,
-    corpus,
     store: batchStore,
   });
   check(
@@ -194,12 +240,15 @@ async function main() {
     status: row.status,
     expires_at: row.expires_at,
     flagged: row.flagged,
+    flags: row.flags,
   }));
   const card = buildBatchView({ batchId: raised.batchId ?? "", rows });
   check("the card renders", Boolean(card), `${card?.items.length} decidable, ${card?.flagged.length} flagged`);
   if (!card) return;
 
-  const unresearched = card.items.filter((item) => item.flagReason === "target_not_in_research");
+  const unresearched = card.items.filter((item) =>
+    item.flags.some((flag) => flag.code === "target_not_in_research"),
+  );
   check(
     "the unresearched recipient is flagged",
     unresearched.length > 0,
@@ -211,7 +260,9 @@ async function main() {
   // --- 6. The real decision planner ----------------------------------------
   // The approve-all scope is the rule the mobile card uses: the unflagged
   // items that are still pending.
-  const scope = card.items.filter((item) => !item.flagReason && item.status === "pending");
+  const scope = card.items.filter(
+    (item) => item.flags.length === 0 && item.status === "pending",
+  );
   const scopeTargets = new Set(scope.flatMap((item) => item.targets));
   const confirm = { count: scope.length, distinctTargets: scopeTargets.size };
 
@@ -257,6 +308,7 @@ async function main() {
     created_at: row.created_at,
     expires_at: row.expires_at,
     flagged: row.flagged,
+    flags: row.flags,
   }));
   const gateStore: ApprovalGateStore = {
     findByDigest: async ({ runId, toolName, argsDigest }) =>
@@ -316,6 +368,7 @@ async function main() {
       status: approvedIds.has(row.id) ? ("approved" as const) : ("pending" as const),
       expires_at: row.expires_at,
       flagged: row.flagged ?? false,
+      flags: row.flags ?? null,
     })),
   );
   const gated = await toolGateNode({ pendingCalls, toolLog: [] });

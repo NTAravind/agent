@@ -1,6 +1,10 @@
-import type { ProposedAction } from "@agent/shared";
+import type { ProposalFlag, ProposalFlagCode, ProposedAction } from "@agent/shared";
 
 import type { ProposalArgSchema } from "@/lib/agent/proposals";
+import {
+  normalizeTarget,
+  targetFieldsFor,
+} from "@/lib/agent/targets";
 import { declarations } from "@/lib/agent/tools";
 
 /**
@@ -13,19 +17,16 @@ import { declarations } from "@/lib/agent/tools";
  * approve-all endpoint re-checks against the batch.
  *
  * Everything here is pure: the inputs are the proposals, the round's
- * recorded research (`corpus` = specialist answers + the cross-checker's
- * notes) and the tool catalog — no database, no model.
+ * **observed** targets (the candidates extracted from the raw output of the
+ * tools that fetched external data — Phase 3C, A1) and the tool catalog —
+ * no database, no model.
  *
- * Flags ride in the approval row's `reason` as a trailing marker
- * (` [flag:target_not_in_research]`, ` [flag:duplicate_target]`) so no
- * migration is needed to remember *why* a row is flagged:
- *
- * - **verify-flagged** — `flagged` with NO marker: shown, never decidable,
- *   never executed;
- * - **provenance-flagged** — `flagged` WITH a marker: shown with the
- *   reason, individually decidable (the user's override), excluded from
- *   approve-all;
- * - if both apply, verify dominates and no marker is written.
+ * The flags are **typed** (Phase 3C, A2): a proposal that the safeguards
+ * flag carries `{ code: "target_not_in_research" }` or
+ * `{ code: "duplicate_target" }` in its `flags` array — the source of
+ * truth, read by the approval row, the batch GET and the mobile card. The
+ * old convention (a marker in the row's free-text `reason`) is only *read*
+ * now, for the rows written before the typed field existed.
  */
 
 /** The cap on one argument field (16 KiB). Larger proposals are dropped. */
@@ -37,49 +38,44 @@ export const MAX_TARGET_ARGS_BYTES = 64 * 1024;
 /** The cap on one batch (25 items). The root proposal cap is also 25. */
 export const MAX_BATCH_ITEMS = 25;
 
-/** Why the safeguards flagged a proposal (written as a `reason` marker). */
-export type FlagReason = "target_not_in_research" | "duplicate_target";
+/**
+ * The flags the deterministic safeguards can raise — the subset of the
+ * shared flag codes that is not the verifier's.
+ */
+export type FlagReason = Extract<
+  ProposalFlagCode,
+  "target_not_in_research" | "duplicate_target"
+>;
 
-/** The trailing marker a provenance flag appends to the row's reason. */
-export function flagReasonMarker(reason: FlagReason): string {
-  return ` [flag:${reason}]`;
+/** The typed flag of one safeguard verdict. */
+export function flagOf(reason: FlagReason): ProposalFlag {
+  return { code: reason };
 }
 
 /**
- * Reads a flag reason back out of a row's reason (parse-all: a reason may
- * carry the marker, or be a plain rationale). `null` means "not flagged by
- * the safeguards" — which, on a `flagged` row, means verify flagged it.
+ * The legacy marker the old convention wrote into the row's `reason`
+ * (` [flag:target_not_in_research]`). **Read-only**: the typed `flags`
+ * field is the source of truth, and a row that carries a typed flag never
+ * needs this. It exists so a row written before the typed field still
+ * renders its flag.
  */
-export function parseFlagReason(reason: string | null | undefined): FlagReason | null {
+export function parseLegacyFlagMarker(reason: string | null | undefined): FlagReason | null {
   if (!reason) return null;
   const match = /\s\[flag:(target_not_in_research|duplicate_target)\]\s*$/.exec(reason);
   return match ? (match[1] as FlagReason) : null;
 }
 
 /**
- * Per-tool target fields: a small registry for the tools whose outbound
- * target lives somewhere the generic key list would not find it. Tools not
- * in the registry fall back to the generic target keys below, so an MCP
- * send tool (`mcp_composio_send_email` with `to:`) extracts like the mock.
+ * The row's rationale without the legacy marker — what the card shows as
+ * the reason for the action.
  */
-const TOOL_TARGET_FIELDS: Record<string, readonly string[]> = {
-  send_email: ["to", "cc", "bcc"],
-  fetch_page: ["url"],
-};
+export function stripLegacyFlagMarker(reason: string | null | undefined): string | null {
+  if (!reason) return reason ?? null;
+  const stripped = reason.replace(/\s\[flag:(target_not_in_research|duplicate_target)\]\s*$/, "").trim();
+  return stripped || null;
+}
 
-/** The generic outbound-target argument keys (the fallback extractor). */
-const TARGET_KEYS = [
-  "to",
-  "cc",
-  "bcc",
-  "recipient",
-  "email",
-  "phone",
-  "url",
-  "address",
-  "target",
-] as const;
-
+/** The string values of one argument field (a string or an array of them). */
 function stringValues(value: unknown): string[] {
   if (typeof value === "string") return [value];
   if (Array.isArray(value)) {
@@ -91,20 +87,21 @@ function stringValues(value: unknown): string[] {
 /**
  * The outbound target(s) of a proposal — recipient address(es), URL,
  * phone — extracted from args with the per-tool registry and the generic
- * target-key fallback. Normalized (trimmed, lowercased) and deduplicated
- * within one proposal, so comparisons, provenance checks and the
- * approve-all confirm all speak the same language. A tool with no target
- * field (an internal write, say) extracts nothing: there is no outbound
- * target to be absent from the research.
+ * target-key fallback. Normalized (trimmed, lowercased, `mailto:` stripped,
+ * punctuation trimmed, phone digits, URL host lowercased) and deduplicated
+ * within one proposal, so comparisons, provenance checks and the approve-all
+ * confirm all speak the same language. A tool with no target field (an
+ * internal write, say) extracts nothing: there is no outbound target to be
+ * absent from the research.
  */
 export function extractTargets(tool: string, args: unknown): string[] {
   if (!args || typeof args !== "object" || Array.isArray(args)) return [];
   const record = args as Record<string, unknown>;
-  const fields = TOOL_TARGET_FIELDS[tool] ?? TARGET_KEYS;
+  const fields = targetFieldsFor(tool);
   const found = new Set<string>();
   for (const field of fields) {
     for (const raw of stringValues(record[field])) {
-      const target = raw.trim().toLowerCase();
+      const target = normalizeTarget(raw);
       if (target) found.add(target);
     }
   }
@@ -172,11 +169,15 @@ export function validateProposalArgs(
   return { ok: true };
 }
 
-/** One proposal the batch kept, with its provenance flag (when it has one). */
+/** One proposal the batch kept, with its typed flags. */
 export type KeptProposal = {
   proposal: ProposedAction;
-  /** Set when the safeguards flagged it; absent for a clean proposal. */
-  flagReason?: FlagReason;
+  /**
+   * The typed flags the safeguards raised (Phase 3C, A2). Empty for a clean
+   * proposal; at most one flag — research absence is reported before
+   * duplication.
+   */
+  flags: ProposalFlag[];
 };
 
 /** One proposal the batch refused to raise (reported as a run event). */
@@ -188,35 +189,42 @@ export type DroppedProposal = {
 
 /**
  * The pre-card filter: validates every proposal (schema + size), extracts
- * its targets and flags it against the round's recorded research, flags
+ * its targets and flags it against the round's **observed** targets, flags
  * duplicate targets, and enforces the batch cap. Pure and order-preserving:
  * what survives is what the card shows, in proposal order.
  *
- * - **provenance** — a proposal whose target appears nowhere in `corpus`
- *   is flagged `target_not_in_research`. An empty corpus is not a pass: a
- *   target absent from the whole record is exactly what the check exists to
- *   catch. A proposal with no extractable target has nothing to verify and
- *   is never provenance-flagged.
+ * - **provenance** — a proposal whose target is not among the targets the
+ *   round observed (the raw outputs of the tools that fetched external
+ *   data) is flagged `target_not_in_research`. The comparison is **exact**
+ *   on the normalized values: a paraphrase or a partial address is not the
+ *   address. An empty corpus is not a pass — a target nobody observed is
+ *   exactly what the check exists to catch. A proposal with no extractable
+ *   target has nothing to verify and is never provenance-flagged.
  * - **duplicates** — a target proposed by more than one proposal flags
  *   every proposal that carries it (the verify-flagged ones keep verify's
- *   verdict: no marker).
+ *   verdict: `verifier_flagged`).
  * - **precedence** — research absence is reported before duplication, and
- *   verify's verdict before both (a verify-flagged digest gets no marker).
+ *   verify's verdict before both.
  */
 export function filterBatchProposals(input: {
   proposals: readonly ProposedAction[];
-  /** The recorded research: specialist answers + cross-check notes. */
-  corpus?: readonly string[];
+  /**
+   * The targets the round **observed** — the candidates extracted from the
+   * raw outputs of the tools that fetched external data (Phase 3C, A1).
+   * Model-written text is never part of it.
+   */
+  observedTargets?: readonly string[];
   /** Defaults to the built-in catalog; pass null to disable schema checks. */
   schemaFor?: SchemaFor | null;
-  /** Digests verify flagged — those stay verify-flagged (no marker). */
+  /** Digests verify flagged — those stay verify-flagged. */
   flaggedDigests?: Iterable<string>;
   maxBatch?: number;
 }): { kept: KeptProposal[]; dropped: DroppedProposal[] } {
-  const corpusText = (input.corpus ?? [])
-    .filter((part) => Boolean(part))
-    .join("\n")
-    .toLowerCase();
+  const observed = new Set<string>();
+  for (const raw of input.observedTargets ?? []) {
+    const normalized = normalizeTarget(raw);
+    if (normalized) observed.add(normalized);
+  }
   const verify = input.flaggedDigests ? new Set(input.flaggedDigests) : null;
   const schemaFor = input.schemaFor === undefined ? defaultSchemaFor : input.schemaFor;
   const maxBatch = input.maxBatch ?? MAX_BATCH_ITEMS;
@@ -233,19 +241,23 @@ export function filterBatchProposals(input: {
       });
       continue;
     }
-    kept.push({ proposal });
+    kept.push({ proposal, flags: [] });
   }
 
-  // Provenance: the target must appear in the round's recorded research.
-  // Verify's verdict dominates — a verify-flagged digest never gets a marker.
+  // Provenance: the target must be among the targets the round observed.
+  // Verify's verdict dominates — a verify-flagged digest is flagged as
+  // `verifier_flagged`, never with a safeguard flag.
   const targetsOf = kept.map((entry) =>
     extractTargets(entry.proposal.tool, entry.proposal.args),
   );
   kept.forEach((entry, index) => {
-    if (verify?.has(entry.proposal.args_digest)) return;
+    if (verify?.has(entry.proposal.args_digest)) {
+      entry.flags = [{ code: "verifier_flagged" }];
+      return;
+    }
     const targets = targetsOf[index];
-    if (targets.length > 0 && !targets.some((target) => corpusText.includes(target))) {
-      entry.flagReason = "target_not_in_research";
+    if (targets.length > 0 && !targets.some((target) => observed.has(target))) {
+      entry.flags = [flagOf("target_not_in_research")];
     }
   });
 
@@ -256,9 +268,9 @@ export function filterBatchProposals(input: {
     for (const target of targets) owners.set(target, (owners.get(target) ?? 0) + 1);
   });
   kept.forEach((entry, index) => {
-    if (entry.flagReason || verify?.has(entry.proposal.args_digest)) return;
+    if (entry.flags.length > 0) return;
     if (targetsOf[index].some((target) => (owners.get(target) ?? 0) > 1)) {
-      entry.flagReason = "duplicate_target";
+      entry.flags = [flagOf("duplicate_target")];
     }
   });
 

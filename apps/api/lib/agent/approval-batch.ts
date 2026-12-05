@@ -1,16 +1,15 @@
 import { randomUUID } from "node:crypto";
 
-import type { ProposedAction } from "@agent/shared";
+import { ProposalFlagsSchema, type ProposalFlag, type ProposedAction } from "@agent/shared";
 
 import { APPROVAL_TTL_MS } from "@/lib/approvals";
 import {
   distinctTargetCount,
   extractTargets,
   filterBatchProposals,
-  flagReasonMarker,
-  parseFlagReason,
+  parseLegacyFlagMarker,
+  stripLegacyFlagMarker,
   type DroppedProposal,
-  type FlagReason,
   type SchemaFor,
 } from "@/lib/agent/batch-safeguards";
 import { acceptProposals, supabaseProposalStore } from "@/lib/agent/proposals";
@@ -55,6 +54,12 @@ export type BatchApprovalRow = {
   created_at: string;
   /** Verification flagged it: shown, never decidable, never executed. */
   flagged: boolean;
+  /**
+   * The typed flags (Phase 3C, A2) — the source of truth for *why* a row is
+   * flagged. NULL/empty on a row written before the field existed: the
+   * legacy marker in its reason is read as a fallback.
+   */
+  flags?: ProposalFlag[] | null;
 };
 
 /**
@@ -72,13 +77,60 @@ export type BatchRowSource = {
   status: "pending" | "approved" | "denied" | "expired";
   expires_at: string | null;
   flagged?: boolean;
+  /** The typed flags (Phase 3C, A2). */
+  flags?: ProposalFlag[] | null;
 };
+
+/**
+ * The flags of one row — the typed field first, the legacy marker only as a
+ * fallback for the rows written before the typed field existed (Phase 3C,
+ * A2).
+ *
+ * - a row with a typed flag reads exactly those flags;
+ * - a row without one but with the legacy marker in its reason reads the
+ *   marker's flag (the old convention);
+ * - a row that is flagged and carries neither is the verifier's verdict:
+ *   `verifier_flagged`.
+ */
+export function rowFlags(row: {
+  flags?: ProposalFlag[] | null;
+  reason?: string | null;
+  flagged?: boolean;
+}): ProposalFlag[] {
+  const parsed = ProposalFlagsSchema.safeParse(row.flags ?? []);
+  if (parsed.success && parsed.data.length > 0) return parsed.data;
+  const legacy = parseLegacyFlagMarker(row.reason);
+  if (legacy) return [{ code: legacy }];
+  if (row.flagged) return [{ code: "verifier_flagged" }];
+  return [];
+}
+
+/** True when the row carries the verifier's verdict — never decidable. */
+export function isVerifierFlagged(row: {
+  flags?: ProposalFlag[] | null;
+  reason?: string | null;
+  flagged?: boolean;
+}): boolean {
+  return rowFlags(row).some((flag) => flag.code === "verifier_flagged");
+}
+
+/** True when the row carries any flag at all. */
+export function isFlagged(row: {
+  flags?: ProposalFlag[] | null;
+  reason?: string | null;
+  flagged?: boolean;
+}): boolean {
+  return rowFlags(row).length > 0;
+}
 
 /** The fields a decision summary reads — a fresh insert row qualifies too. */
 export type BatchRowView = Pick<
   BatchApprovalRow,
-  "id" | "tool_name" | "args" | "args_digest" | "status" | "expires_at" | "flagged"
->;
+  "id" | "tool_name" | "args" | "args_digest" | "status" | "expires_at" | "flagged" | "flags"
+> & {
+  /** The rationale — optional, and the legacy marker's home (Phase 3C, A2). */
+  reason?: string | null;
+};
 
 /** A batch item's effective status: TTL expiry counts as a denial. */
 export type BatchItemStatus = "approved" | "denied" | "expired" | "pending";
@@ -122,7 +174,9 @@ export function effectiveBatchItemStatus(
  * The decisions of a whole batch — what the graph waits for.
  *
  * Flagged items are counted apart: they are not decidable, so they must
- * never hold the batch open (`pending` counts unflagged rows only).
+ * never hold the batch open (`pending` counts unflagged rows only). The
+ * flags are the **typed** ones (Phase 3C, A2) — a legacy row without them
+ * is read through its marker.
  */
 export function summarizeBatch(
   rows: readonly BatchRowView[],
@@ -133,7 +187,7 @@ export function summarizeBatch(
     args: row.args,
     args_digest: row.args_digest,
     status: effectiveBatchItemStatus(row, now),
-    flagged: row.flagged ?? false,
+    flagged: isFlagged(row),
   }));
   const count = (status: BatchItemStatus) =>
     items.filter((item) => item.status === status).length;
@@ -189,9 +243,9 @@ export function roundDecisionReport(
  * Denied and expired items are never executed, and one call is emitted per
  * `args_digest` (one approval authorizes one execution). A verify-flagged
  * row can never become `approved` through the endpoint; the extra guard
- * keeps that true even for a hand-written row. A provenance-flagged row
- * (marker in its reason) **does** execute when the human overrides it
- * item by item — `approved` is the gate for it.
+ * keeps that true even for a hand-written row. A deterministically flagged
+ * row (`target_not_in_research`, `duplicate_target`) **does** execute when
+ * the human overrides it item by item — `approved` is the gate for it.
  */
 export function approvedCallsOf(
   rows: ReadonlyArray<BatchRowView & { reason?: string | null }>,
@@ -200,7 +254,7 @@ export function approvedCallsOf(
   const calls: ToolCallInfo[] = [];
   for (const row of rows) {
     if (row.status !== "approved") continue;
-    if ((row.flagged ?? false) && !parseFlagReason(row.reason)) continue;
+    if (isVerifierFlagged(row)) continue;
     const digest = row.args_digest ?? row.id;
     if (seen.has(digest)) continue;
     seen.add(digest);
@@ -234,6 +288,8 @@ export type BatchRowInsert = {
    */
   created_at: string;
   flagged: boolean;
+  /** The typed flags (Phase 3C, A2) — the source of truth for the card. */
+  flags: ProposalFlag[];
 };
 
 /**
@@ -245,11 +301,11 @@ export type BatchRowInsert = {
  *
  * `flaggedDigests` carries verify's verdict (Step 6): a proposal whose
  * digest is in the set becomes a flagged row — visible, never decidable.
- * `flagReasons` carries the deterministic safeguards' verdict (follow-up
- * step 3): such a row is flagged too, but its reason ends in a
- * ` [flag:…]` marker, which is what makes it individually decidable (the
- * user's override) while staying out of approve-all. When both apply,
- * verify dominates and no marker is written.
+ * `flags` carries the **typed** flags (Phase 3C, A2): the safeguard's
+ * verdict for the row (`target_not_in_research`, `duplicate_target`) — such
+ * a row is flagged too, but it stays individually decidable (the user's
+ * override) while staying out of approve-all. When both apply, verify
+ * dominates: the row carries `verifier_flagged` only.
  */
 export function buildBatchRows(input: {
   batchId: string;
@@ -259,24 +315,18 @@ export function buildBatchRows(input: {
   now?: Date;
   ttlMs?: number;
   flaggedDigests?: Iterable<string>;
-  /** Digest → provenance reason, for the safeguards' flags. */
-  flagReasons?: ReadonlyMap<string, FlagReason>;
+  /** Digest → the typed flags of that row. */
+  flags?: ReadonlyMap<string, readonly ProposalFlag[]>;
 }): BatchRowInsert[] {
   const now = input.now ?? new Date();
   const expiresAt = new Date(now.getTime() + (input.ttlMs ?? APPROVAL_TTL_MS)).toISOString();
   const flagged = input.flaggedDigests ? new Set(input.flaggedDigests) : null;
   return input.proposals.map((proposal, index) => {
     const verifyFlagged = flagged?.has(proposal.args_digest) ?? false;
-    const flagReason = verifyFlagged
-      ? undefined
-      : input.flagReasons?.get(proposal.args_digest);
+    const flags: ProposalFlag[] = verifyFlagged
+      ? [{ code: "verifier_flagged" }]
+      : [...(input.flags?.get(proposal.args_digest) ?? proposal.flags ?? [])];
     const rationale = proposal.rationale || null;
-    const reason =
-      flagReason && rationale
-        ? `${rationale}${flagReasonMarker(flagReason)}`
-        : flagReason
-          ? flagReasonMarker(flagReason)
-          : rationale;
     return {
       id: randomUUID(),
       user_id: input.userId,
@@ -284,12 +334,13 @@ export function buildBatchRows(input: {
       tool_name: proposal.tool,
       args: proposal.args,
       args_digest: proposal.args_digest,
-      reason,
+      reason: rationale,
       status: "pending" as const,
       batch_id: input.batchId,
       expires_at: expiresAt,
       created_at: new Date(now.getTime() + index).toISOString(),
-      flagged: verifyFlagged || Boolean(flagReason),
+      flagged: verifyFlagged || flags.length > 0,
+      flags,
     };
   });
 }
@@ -302,10 +353,15 @@ export type ApprovalBatchStore = {
   insertBatch(rows: BatchRowInsert[]): Promise<void>;
   /** The proposals the root's children stored on their work tasks. */
   loadScopeProposals(rootTaskId: string): Promise<ProposedAction[]>;
+  /**
+   * The targets the root's children **observed** in raw tool output
+   * (Phase 3C, A1) — the provenance corpus.
+   */
+  loadScopeTargets(rootTaskId: string): Promise<string[]>;
 };
 
 const BATCH_COLUMNS =
-  "id, run_id, tool_name, args, args_digest, reason, status, expires_at, created_at, batch_id, flagged";
+  "id, run_id, tool_name, args, args_digest, reason, status, expires_at, created_at, batch_id, flagged, flags";
 
 /** The Supabase-backed store (service role). */
 export const supabaseApprovalBatchStore: ApprovalBatchStore = {
@@ -330,6 +386,8 @@ export const supabaseApprovalBatchStore: ApprovalBatchStore = {
   },
   loadScopeProposals: (rootTaskId) =>
     supabaseProposalStore.loadScopeProposals(rootTaskId, rootTaskId),
+  loadScopeTargets: (rootTaskId: string) =>
+    supabaseProposalStore.loadScopeTargets(rootTaskId, rootTaskId),
 };
 
 /**
@@ -344,7 +402,8 @@ export const supabaseApprovalBatchStore: ApprovalBatchStore = {
  *
  * Before anything is raised, the proposals pass the deterministic
  * safeguards (follow-up step 3): schema + size validation, provenance and
- * duplicate flags against `corpus` (the round's recorded research), and
+ * duplicate flags against the targets the round **observed** (the raw tool
+ * outputs — Phase 3C, A1), and
  * the batch cap. Dropped proposals become a run event at the caller; kept
  * proposals carry their flag reason into the row.
  */
@@ -357,8 +416,13 @@ export async function raiseApprovalBatch(input: {
   ttlMs?: number;
   /** Digests verify flagged (Step 6) — those rows are never decidable. */
   flaggedDigests?: Iterable<string>;
-  /** The round's recorded research the provenance check reads. */
-  corpus?: readonly string[];
+  /**
+   * The targets the round **observed** — the candidates extracted from the
+   * raw outputs of the tools that fetched external data (Phase 3C, A1). The
+   * provenance check compares a proposal's targets against this set, by
+   * exact normalized equality. Model-written text is never part of it.
+   */
+  observedTargets?: readonly string[];
   /** The tool schema reader (default: the built-in catalog). */
   schemaFor?: SchemaFor | null;
 }): Promise<{
@@ -395,10 +459,14 @@ export async function raiseApprovalBatch(input: {
   }
 
   // The pre-card safeguards: validate, extract targets, flag against the
-  // recorded research, flag duplicates, cap the batch.
+  // targets the round observed, flag duplicates, cap the batch. The corpus
+  // comes from the children's stored raw tool output (Phase 3C, A1) unless
+  // the caller passes one explicitly.
+  const observedTargets =
+    input.observedTargets ?? (await store.loadScopeTargets(input.rootTaskId));
   const { kept, dropped } = filterBatchProposals({
     proposals: accepted,
-    corpus: input.corpus ?? [],
+    observedTargets,
     ...(input.schemaFor !== undefined ? { schemaFor: input.schemaFor } : {}),
     ...(input.flaggedDigests ? { flaggedDigests: input.flaggedDigests } : {}),
   });
@@ -415,10 +483,11 @@ export async function raiseApprovalBatch(input: {
     now,
     ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
     ...(input.flaggedDigests ? { flaggedDigests: input.flaggedDigests } : {}),
-    flagReasons: new Map(
+    // The typed flags the safeguards raised (Phase 3C, A2).
+    flags: new Map(
       kept.flatMap((entry) =>
-        entry.flagReason
-          ? ([[entry.proposal.args_digest, entry.flagReason]] as const)
+        entry.flags.length > 0
+          ? ([[entry.proposal.args_digest, entry.flags]] as const)
           : [],
       ),
     ),
@@ -438,8 +507,8 @@ export async function raiseApprovalBatch(input: {
 
 /**
  * One item as the batch card shows it: tool, exact stored args, rationale,
- * the extracted outbound target(s) and — for a safeguards flag — the reason
- * it is flagged.
+ * the extracted outbound target(s) and — when it carries one — its **typed**
+ * flag.
  */
 export type BatchItemView = {
   id: string;
@@ -453,12 +522,15 @@ export type BatchItemView = {
   /** The outbound target(s) extracted from args (recipient, URL, phone). */
   targets: string[];
   /**
-   * The deterministic flag on this item (`target_not_in_research` /
-   * `duplicate_target`): shown with the reason, individually decidable
-   * (the user's override), never part of "approve all". Absent on a clean
-   * item — and on a verify-flagged one, which lives in `flagged` instead.
+   * The typed flags on this item (Phase 3C, A2). Empty for a clean item.
+   *
+   * - `target_not_in_research` / `duplicate_target` — the deterministic
+   *   safeguards' verdict: shown with the reason, individually decidable
+   *   (the user's override), never part of "approve all";
+   * - `verifier_flagged` — the verifier's verdict: shown in the `flagged`
+   *   list, never decidable, never executed.
    */
-  flagReason?: FlagReason;
+  flags: ProposalFlag[];
 };
 
 /** What `GET /api/approvals/batch/:batchId` returns. */
@@ -478,9 +550,9 @@ export type BatchView = {
     flagged: number;
   };
   /**
-   * The decidable items, oldest first: clean ones plus provenance-flagged
-   * ones (each carrying `flagReason` and `targets`), so approving one of
-   * those is an explicit per-item override.
+   * The decidable items, oldest first: clean ones plus deterministically
+   * flagged ones (each carrying its typed `flags` and `targets`), so
+   * approving one of those is an explicit per-item override.
    */
   items: BatchItemView[];
   /**
@@ -492,11 +564,12 @@ export type BatchView = {
 
 /**
  * Renders one batch for the card. The split is by *why* a row is flagged:
- * a verify-flagged row (no marker) goes to `flagged` so a client cannot
- * approve it by accident, while a provenance-flagged row (marker) stays in
- * `items` with its `flagReason` — the user may override it item by item,
- * but `approve all` never includes it. Returns null for an empty batch (a
- * batch that does not exist).
+ * a verify-flagged row (`verifier_flagged`) goes to `flagged` so a client
+ * cannot approve it by accident, while a deterministically flagged row
+ * (`target_not_in_research`, `duplicate_target`) stays in `items` with its
+ * typed flags — the user may override it item by item, but `approve all`
+ * never includes it. Returns null for an empty batch (a batch that does not
+ * exist).
  */
 export function buildBatchView(input: {
   batchId: string;
@@ -515,6 +588,8 @@ export function buildBatchView(input: {
       status: row.status,
       expires_at: row.expires_at,
       flagged: row.flagged ?? false,
+      reason: row.reason,
+      flags: row.flags ?? null,
     })),
     now,
   );
@@ -523,20 +598,21 @@ export function buildBatchView(input: {
   const flagged: BatchItemView[] = [];
   input.rows.forEach((row, index) => {
     const item = summary.items[index];
-    const flagReason = parseFlagReason(row.reason);
+    const flags = rowFlags(row);
     const view: BatchItemView = {
       id: row.id,
       tool: item.tool,
       args: row.args,
       args_digest: row.args_digest ?? null,
-      rationale: row.reason,
+      // The rationale without the legacy flag marker (Phase 3C, A2).
+      rationale: stripLegacyFlagMarker(row.reason),
       status: item.status,
       expires_at: row.expires_at,
       targets: extractTargets(item.tool, row.args),
-      ...(flagReason ? { flagReason } : {}),
+      flags,
     };
-    const verifyFlagged = (row.flagged ?? false) && !flagReason;
-    (verifyFlagged ? flagged : items).push(view);
+    const verifierFlagged = flags.some((flag) => flag.code === "verifier_flagged");
+    (verifierFlagged ? flagged : items).push(view);
   });
 
   return {
@@ -615,9 +691,10 @@ const DECISIONS = new Set<string>(["approve", "deny"]);
  * - an **unknown or foreign item id rejects the whole request** (nothing is
  *   planned) — a partial decision is never written;
  * - a **verify-flagged item is not decidable**, `all` skips it, and naming
- *   it is a rejection. A **provenance-flagged** item (marker in its reason)
- *   *is* decidable item by item — approving one is the user's override —
- *   but `all: "approve"` never includes it;
+ *   it is a rejection. A **deterministically flagged** item
+ *   (`target_not_in_research`, `duplicate_target`) *is* decidable item by
+ *   item — approving one is the user's override — but `all: "approve"`
+ *   never includes it;
  * - **`all: "approve"` requires `confirm`** — the restated item count and
  *   distinct-target count of the card's unflagged items *still pending*
  *   (what approve-all will approve); a missing or mismatched confirm
@@ -659,8 +736,7 @@ export function planBatchDecisions(input: {
     // in the set — the card counts the same rows from what it shows.
     const unflagged = rows.filter(
       (row) =>
-        !(row.flagged ?? false) &&
-        effectiveBatchItemStatus(row, now) === "pending",
+        !isFlagged(row) && effectiveBatchItemStatus(row, now) === "pending",
     );
     if (unflagged.length === 0) {
       // Nothing would be approved: this is a replay of a request that
@@ -705,7 +781,7 @@ export function planBatchDecisions(input: {
 
   if (all !== undefined) {
     for (const row of rows) {
-      if (!(row.flagged ?? false)) targets.push({ id: row.id, decision: all });
+      if (!isFlagged(row)) targets.push({ id: row.id, decision: all });
     }
   } else {
     const seen = new Set<string>();
@@ -728,10 +804,11 @@ export function planBatchDecisions(input: {
           message: "One of the items is not part of this batch.",
         };
       }
-      // Verify-flagged (flagged, no marker) is never decidable. A
-      // provenance-flagged row carries its marker — deciding it here is
-      // exactly the user's per-item override.
-      if ((row.flagged ?? false) && !parseFlagReason(row.reason)) {
+      // Verify-flagged (`verifier_flagged`) is never decidable. A
+      // deterministically flagged row carries `target_not_in_research` or
+      // `duplicate_target` — deciding it here is exactly the user's
+      // per-item override.
+      if (isVerifierFlagged(row)) {
         return {
           ok: false,
           status: 400,
@@ -766,7 +843,7 @@ export function planBatchDecisions(input: {
   }
 
   const decided = rows.every(
-    (row) => (row.flagged ?? false) || statusById.get(row.id) !== "pending",
+    (row) => isFlagged(row) || statusById.get(row.id) !== "pending",
   );
 
   if (decided) {

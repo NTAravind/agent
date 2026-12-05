@@ -3,6 +3,7 @@ import { Annotation } from "@langchain/langgraph";
 import type { ProposedAction } from "@agent/shared";
 
 import { mergeProposalState } from "@/lib/agent/proposals";
+import { MAX_TARGETS_PER_RUN } from "@/lib/agent/targets";
 import type { ToolCallInfo } from "@/lib/agent/tools";
 import type { GroupHandoff } from "@/lib/groups/types";
 
@@ -84,6 +85,24 @@ export const AgentState = Annotation.Root({
    */
   proposedActions: Annotation<ProposedAction[]>({
     reducer: (prev, next) => mergeProposalState(prev, next),
+    default: () => [],
+  }),
+  /**
+   * The targets the run **observed** in raw tool output (Phase 3C, A1):
+   * the candidate addresses, URLs and phone numbers extracted from the
+   * tools that fetched external data. Only the candidates are kept — never
+   * a page body — and the list is capped, so a huge page cannot blow up the
+   * checkpoint. The list is the provenance corpus the batch safeguards
+   * check a proposal's target against.
+   */
+  observedTargets: Annotation<string[]>({
+    reducer: (prev, next) => {
+      const merged = [...(prev ?? [])];
+      for (const target of next ?? []) {
+        if (!merged.includes(target)) merged.push(target);
+      }
+      return merged.slice(0, MAX_TARGETS_PER_RUN);
+    },
     default: () => [],
   }),
   /**

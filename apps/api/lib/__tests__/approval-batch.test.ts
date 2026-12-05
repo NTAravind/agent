@@ -193,32 +193,65 @@ describe("the batch card (step 4, GET)", () => {
       row({
         id: "row-2",
         flagged: true,
-        reason: "Send it [flag:target_not_in_research]",
+        flags: [{ code: "target_not_in_research" }],
         args: { to: "stranger@example.com" },
       }),
-      row({ id: "row-3", flagged: true }), // verify-flagged: no marker
+      row({ id: "row-3", flagged: true, flags: [{ code: "verifier_flagged" }] }),
     ];
 
     const batch = buildBatchView({ batchId: BATCH, rows });
 
     assert.ok(batch);
-    // The decidable list carries the provenance flag with its reason and
-    // the extracted recipients; verify's verdict stays in `flagged`.
+    // The decidable list carries the typed flag with its targets; verify's
+    // verdict stays in `flagged`.
     assert.deepEqual(
       batch.items.map((item) => item.id),
       ["row-1", "row-2"],
     );
-    assert.equal(batch.items[1].flagReason, "target_not_in_research");
+    assert.deepEqual(batch.items[1].flags, [{ code: "target_not_in_research" }]);
     assert.deepEqual(batch.items[1].targets, ["stranger@example.com"]);
     assert.deepEqual(batch.items[0].targets, ["alice@example.com"]);
-    assert.equal(batch.items[1].rationale, "Send it [flag:target_not_in_research]");
+    assert.deepEqual(batch.items[0].flags, [], "a clean item carries no flag");
+    assert.equal(batch.items[1].rationale, "Send the outreach email the user asked for");
     assert.deepEqual(
       batch.flagged.map((item) => item.id),
       ["row-3"],
     );
+    assert.deepEqual(batch.flagged[0].flags, [{ code: "verifier_flagged" }]);
     assert.equal(batch.counts.flagged, 1);
     assert.equal(batch.counts.pending, 2);
     assert.equal(batch.decided, false);
+  });
+
+  it("renders the flag of an old row that only carries the legacy text (A2)", () => {
+    // A row written before the typed field existed: the marker in its reason
+    // is the only record of the flag. It must still render one.
+    const rows: BatchRowSource[] = [
+      row({
+        id: "row-1",
+        flagged: true,
+        reason: "Send it [flag:target_not_in_research]",
+        args: { to: "stranger@example.com" },
+      }),
+      row({ id: "row-2", flagged: true, reason: "Send it" }),
+    ];
+
+    const batch = buildBatchView({ batchId: BATCH, rows });
+
+    assert.ok(batch);
+    assert.deepEqual(
+      batch.items.map((item) => item.id),
+      ["row-1"],
+      "the legacy provenance row stays decidable (the user's override)",
+    );
+    assert.deepEqual(batch.items[0].flags, [{ code: "target_not_in_research" }]);
+    assert.equal(batch.items[0].rationale, "Send it", "the marker is not part of the rationale");
+    assert.deepEqual(
+      batch.flagged.map((item) => item.id),
+      ["row-2"],
+      "a legacy flagged row without a marker is the verifier's verdict",
+    );
+    assert.deepEqual(batch.flagged[0].flags, [{ code: "verifier_flagged" }]);
   });
 });
 
@@ -370,7 +403,10 @@ describe("deciding a batch (step 4, plan)", () => {
   });
 
   it("refuses a verify-flagged item, and 'all' skips it (closing it as expired)", () => {
-    const rows = [row({ id: "row-1", flagged: true }), row({ id: "row-2" })];
+    const rows = [
+      row({ id: "row-1", flagged: true, flags: [{ code: "verifier_flagged" }] }),
+      row({ id: "row-2" }),
+    ];
 
     const named = planBatchDecisions({
       rows,
@@ -398,14 +434,14 @@ describe("deciding a batch (step 4, plan)", () => {
       row({
         id: "row-1",
         flagged: true,
-        reason: "Send it [flag:target_not_in_research]",
+        flags: [{ code: "target_not_in_research" }],
         args: { to: "stranger@example.com" },
       }),
       row({ id: "row-2", args: { to: "alice@example.com" } }),
     ];
 
     // Naming the flagged item is the user's explicit override — allowed,
-    // because its reason carries the provenance marker (not verify's verdict).
+    // because its typed flag is the deterministic one (not verify's verdict).
     const planned = planBatchDecisions({
       rows,
       request: {
@@ -438,6 +474,7 @@ describe("deciding a batch (step 4, plan)", () => {
       expires_at: entry.expires_at,
       flagged: entry.flagged ?? false,
       reason: entry.reason,
+      flags: entry.flags ?? null,
     }));
     assert.deepEqual(
       approvedCallsOf(resulting).map((call) => call.id),
@@ -451,7 +488,7 @@ describe("deciding a batch (step 4, plan)", () => {
       row({
         id: "row-1",
         flagged: true,
-        reason: "Send it [flag:duplicate_target]",
+        flags: [{ code: "duplicate_target" }],
         args: { to: "stranger@example.com" },
       }),
       row({ id: "row-2", args: { to: "a@example.com" } }),
@@ -722,10 +759,12 @@ describe("the batch endpoints (source)", () => {
     const plan = source("lib/agent/approval-batch.ts");
     assert.ok(plan.includes("Approving all unflagged items requires confirm"));
     assert.ok(plan.includes("confirm does not match this batch"));
-    // The safeguards run before the card is built, from the recorded research.
+    // The safeguards run before the card is built, against the targets the
+    // round observed in raw tool output (Phase 3C, A1) — never model text.
     const supervisor = source("lib/agent/supervisor.ts");
-    assert.ok(supervisor.includes("corpus,"));
     assert.ok(supervisor.includes("proposals dropped by the batch safeguards"));
+    const batch = source("lib/agent/approval-batch.ts");
+    assert.ok(batch.includes("loadScopeTargets"));
   });
 });
 

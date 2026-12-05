@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import type { Approval, ProposedAction } from "@agent/shared";
 
 import { approvalInputDigest } from "@/lib/approval-digest";
+import { normalizeTarget } from "@/lib/agent/targets";
 import { APPROVAL_TTL_MS } from "@/lib/approvals";
 import type {
   ApprovalBatchStore,
@@ -57,7 +58,11 @@ function makeProposals(count: number): ProposedAction[] {
 
 /** A fake batch store: proposals in, one inserted batch, rows afterwards. */
 function fakeStore(
-  options: { proposals?: ProposedAction[]; rows?: BatchApprovalRow[] } = {},
+  options: {
+    proposals?: ProposedAction[];
+    rows?: BatchApprovalRow[];
+    observedTargets?: string[];
+  } = {},
 ) {
   const inserts: BatchRowInsert[][] = [];
   let rows: BatchApprovalRow[] = options.rows ?? [];
@@ -72,6 +77,7 @@ function fakeStore(
       })) as BatchApprovalRow[];
     },
     loadScopeProposals: async () => options.proposals ?? [],
+    loadScopeTargets: async () => options.observedTargets ?? [],
   };
   return {
     store,
@@ -104,20 +110,17 @@ function batchRows(
   }));
 }
 
-/** The round's research record — what the provenance check reads (step 3). */
-function research(proposals: ProposedAction[]): {
-  children: Array<{ answer: string }>;
-} {
-  return {
-    children: [
-      {
-        answer: proposals
-          .map((proposal) => String((proposal.args as { to?: unknown }).to ?? ""))
-          .filter(Boolean)
-          .join(" "),
-      },
-    ],
-  };
+/**
+ * The targets the round **observed** in raw tool output (Phase 3C, A1) —
+ * what the provenance check reads. Model-written text is never evidence, so
+ * the observed targets come from the store, not from a child's answer.
+ */
+function observedTargetsOf(proposals: ProposedAction[]): string[] {
+  return proposals
+    .map((proposal) => String((proposal.args as { to?: unknown }).to ?? ""))
+    .filter(Boolean)
+    .map((target) => normalizeTarget(target))
+    .filter((target): target is string => Boolean(target));
 }
 
 /** Thrown by the fake interrupt exactly like LangGraph parks a graph. */
@@ -174,11 +177,11 @@ function fakeDeps(store: ApprovalBatchStore, options: { resumes?: number } = {})
 describe("the approve-actions step", () => {
   it("raises one row per proposal on one batch and parks exactly once", async () => {
     const proposals = makeProposals(10);
-    const { store, inserts } = fakeStore({ proposals });
+    const { store, inserts } = fakeStore({ proposals, observedTargets: observedTargetsOf(proposals) });
     const { deps, parked, interrupts, events, notifications } = fakeDeps(store);
 
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(proposals) }, deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK }, deps),
       (error) => error instanceof Parked,
     );
 
@@ -221,7 +224,7 @@ describe("the approve-actions step", () => {
 
   it("raises verify's flagged proposals as flagged rows (step 6)", async () => {
     const proposals = makeProposals(3);
-    const { store, inserts } = fakeStore({ proposals });
+    const { store, inserts } = fakeStore({ proposals, observedTargets: observedTargetsOf(proposals) });
     const { deps, parked, notifications } = fakeDeps(store);
 
     // verify parses its FLAG lines into digests and passes them on state.
@@ -231,7 +234,6 @@ describe("the approve-actions step", () => {
           {
             rootTaskId: ROOT_TASK,
             flaggedDigests: [proposals[1].args_digest],
-            ...research(proposals),
           },
           deps,
         ),
@@ -268,11 +270,14 @@ describe("the approve-actions step", () => {
       child_task_id: CHILD_TASK,
       child_run_id: CHILD_RUN,
     };
-    const { store, inserts } = fakeStore({ proposals: [...valid, invalid] });
+    const { store, inserts } = fakeStore({
+      proposals: [...valid, invalid],
+      observedTargets: observedTargetsOf(valid),
+    });
     const { deps, parked, events } = fakeDeps(store);
 
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(valid) }, deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK }, deps),
       (error) => error instanceof Parked,
     );
 
@@ -325,12 +330,15 @@ describe("the approve-actions step", () => {
 
   it("parks again when a resume arrives with items still open", async () => {
     const proposals = makeProposals(10);
-    const { store, inserts, setRows } = fakeStore({ proposals });
+    const { store, inserts, setRows } = fakeStore({
+      proposals,
+      observedTargets: observedTargetsOf(proposals),
+    });
 
     // Pass 1: the batch is raised and the run parks.
     const first = fakeDeps(store);
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(proposals) }, first.deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK }, first.deps),
       (error) => error instanceof Parked,
     );
     assert.equal(first.parked.length, 1);
@@ -348,7 +356,7 @@ describe("the approve-actions step", () => {
     // The resume supplies a value; the step must re-park, not merge.
     const second = fakeDeps(store, { resumes: 1 });
     await assert.rejects(
-      () => runApproveActions({ rootTaskId: ROOT_TASK, ...research(proposals) }, second.deps),
+      () => runApproveActions({ rootTaskId: ROOT_TASK }, second.deps),
       (error) => error instanceof Parked,
     );
     assert.ok(second.parked.length >= 2, "the run parks again instead of merging");

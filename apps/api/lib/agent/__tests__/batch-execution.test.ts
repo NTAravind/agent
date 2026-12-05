@@ -108,6 +108,7 @@ function decidedStore(rows: BatchApprovalRow[]): ApprovalBatchStore {
       throw new Error("a decided batch is never re-inserted");
     },
     loadScopeProposals: async () => [],
+    loadScopeTargets: async () => [],
   };
 }
 

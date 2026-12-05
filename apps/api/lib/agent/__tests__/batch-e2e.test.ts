@@ -21,7 +21,7 @@ import {
   type BatchRowSource,
 } from "@/lib/agent/approval-batch";
 import { makeToolNodes } from "@/lib/agent/graph";
-import { storeProposedActions, type ProposalStore } from "@/lib/agent/proposals";
+import { storeProposedActions, targetsOfResult, type ProposalStore } from "@/lib/agent/proposals";
 import { runApproveActions, type ApproveActionsDeps } from "@/lib/agent/supervisor";
 import type { McpToolRuntime } from "@/lib/mcp/tools-loader";
 
@@ -139,6 +139,10 @@ function fakeRound() {
       [...tasks.entries()]
         .filter(([taskId, task]) => task.rootTaskId === scopeTaskId && taskId !== excludeTaskId)
         .flatMap(([, task]) => proposalsOf(task.result)),
+    loadScopeTargets: async (scopeTaskId, excludeTaskId) =>
+      [...tasks.entries()]
+        .filter(([taskId, task]) => task.rootTaskId === scopeTaskId && taskId !== excludeTaskId)
+        .flatMap(([, task]) => targetsOfResult(task.result)),
     saveResult: async (taskId, result) => {
       const task = tasks.get(taskId);
       if (task) task.result = result;
@@ -169,6 +173,8 @@ function fakeRound() {
     },
     loadScopeProposals: (rootTaskId) =>
       proposalStore.loadScopeProposals(rootTaskId, rootTaskId),
+    loadScopeTargets: (rootTaskId) =>
+      proposalStore.loadScopeTargets(rootTaskId, rootTaskId),
   };
 
   const decisionStore: BatchDecisionStore = {

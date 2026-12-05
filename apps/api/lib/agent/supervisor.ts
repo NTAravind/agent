@@ -403,18 +403,14 @@ export type ApproveActionsDeps = {
  *
  * **Safeguards (follow-up step 3):** before the card is built, every
  * proposal passes the deterministic checks — schema and size caps, and the
- * provenance/duplicate flags computed against the round's recorded research
- * (`state.children` answers + `state.verification`). What the safeguards
+ * provenance/duplicate flags computed against the targets the round
+ * **observed** in raw tool output (Phase 3C, A1). What the safeguards
  * drop never becomes a row; it is reported as one run event.
  */
 export async function runApproveActions(
   state: {
     rootTaskId: string | null;
     flaggedDigests?: string[];
-    /** The round's specialist answers — part of the provenance corpus. */
-    children?: ReadonlyArray<{ answer?: string }>;
-    /** The cross-checker's notes — also part of the corpus. */
-    verification?: string;
   },
   deps: ApproveActionsDeps,
 ): Promise<Partial<SupervisorStateType>> {
@@ -423,11 +419,6 @@ export async function runApproveActions(
     deps.parkRun ?? ((id: string) => updateRun(id, { status: "awaiting_approval" }));
   const interruptFn = deps.interrupt ?? ((value: unknown) => interrupt(value));
   const notify = deps.notify ?? notifyBatchApproval;
-  /** What the task recorded: the research the provenance check reads. */
-  const corpus = [
-    ...(state.children ?? []).map((child) => child.answer ?? ""),
-    state.verification ?? "",
-  ];
 
   await nodeEvent("approve_actions", "node_start");
   if (!state.rootTaskId) {
@@ -470,7 +461,6 @@ export async function runApproveActions(
       runId,
       userId,
       rootTaskId: state.rootTaskId,
-      corpus,
       ...(state.flaggedDigests && state.flaggedDigests.length > 0
         ? { flaggedDigests: state.flaggedDigests }
         : {}),

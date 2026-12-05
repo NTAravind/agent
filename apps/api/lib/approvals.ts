@@ -1,4 +1,4 @@
-import type { Approval, ApprovalStatus } from "@agent/shared";
+import type { Approval, ApprovalStatus, ProposalFlag } from "@agent/shared";
 
 import { approvalInputDigest } from "@/lib/approval-digest";
 import type { ApprovalGateStore } from "@/lib/approval-gate";
@@ -37,13 +37,15 @@ export type ApprovalRow = {
   expires_at: string | null;
   /** Verification flagged this item (Phase 3B) — never decidable inline. */
   flagged: boolean;
+  /** The typed flags (Phase 3C, A2) — why the row is flagged. */
+  flags?: ProposalFlag[] | null;
 };
 
 /** The Supabase client the approval reads/writes use (injectable in tests). */
 export type ApprovalClient = ReturnType<typeof supabaseAdmin>;
 
 const APPROVAL_COLUMNS =
-  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, batch_id, created_at, expires_at, flagged";
+  "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, batch_id, created_at, expires_at, flagged, flags";
 
 
 /** Tools that ALWAYS require approval before execution. */

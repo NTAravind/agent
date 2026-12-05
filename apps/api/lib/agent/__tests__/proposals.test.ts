@@ -67,6 +67,7 @@ function fakeStore(
     rootTaskId?: string | null;
     result?: unknown;
     siblings?: ProposedAction[];
+    siblingTargets?: string[];
   } = {},
 ): ProposalStore & { saved: Array<{ taskId: string; result: unknown }> } {
   const taskId = options.taskId === undefined ? USER_TASK : options.taskId;
@@ -79,6 +80,7 @@ function fakeStore(
         ? { result: options.result ?? null, rootTaskId: options.rootTaskId ?? null }
         : null,
     loadScopeProposals: async () => options.siblings ?? [],
+    loadScopeTargets: async () => options.siblingTargets ?? [],
     saveResult: async (id, result) => {
       saved.push({ taskId: id, result });
     },
