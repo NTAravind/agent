@@ -278,7 +278,7 @@ Reducers are chosen so retries **append** findings/tool logs and **replace** pen
 | `iterations` | Completed act steps; cap `MAX_AGENT_STEPS = 10` |
 | `pendingCalls` | Tool calls waiting on gate / exec |
 | `toolLog` | ReAct transcript for the current step |
-| `roundsThisStep` | Cap `MAX_TOOL_ROUNDS_PER_STEP = 4` |
+| `roundsThisStep` | Cap `MAX_TOOL_ROUNDS_PER_STEP = 4`, or the brief's `max_tool_rounds` when it is shorter (Phase 3C) |
 | `toolAllow` | Skill narrowing (intersection only) |
 | `loadedSkills` | Trusted vault bodies for finalize (max 4) |
 | `groupHandoff` | Ends the member turn immediately |
@@ -291,6 +291,17 @@ Reducers are chosen so retries **append** findings/tool logs and **replace** pen
 **`act_llm`** — tools are **declarations only**. `stopWhen: isStepCount(1)` so one round returns either tool calls or a step summary. No calls → finding recorded, `stepIndex++`.
 
 **`toolsForStep`** — round 0–1: full set; later rounds: `CORE_TOOLS` (`web_search`, `fetch_page`, `search_notes`, `read_note`, `load_skill`) plus **always-on group tools**. Final round: **no tools** (forced prose). Skills can only **narrow**.
+
+**Late-round MCP tools (Phase 3C, Part B)** — from round 2 on, an MCP tool stays offered only when **all** of these hold:
+
+1. it is **named** — in the task brief's `allowed_tools` (a delegated child) or in the agent's own enabled MCP set (not delegated);
+2. it **passes the delegation ceiling**;
+3. it is **enabled** for the agent and not blocked by any permission;
+4. it fits under the **late-round cap**.
+
+The cap is **8** tools by default (`MCP_LATE_ROUND_CAP`), with a hard maximum of 12 — a larger configured value is clamped to 12. The truncation order is deterministic: the MCP runtime's own order (`loadAgentMcpTools` sorts the no-approval tools first, then by `serverSlug:name`) and then the brief's order. A skill may only **narrow** the late-round set — it can never add a tool the brief did not allow. The late-round tools go through the **same** `tool_gate` / `tool_exec` as any other call: being offered is not being trusted.
+
+A brief's `max_tool_rounds` now shortens the step's rounds end-to-end (it used to be parsed and then ignored — the graph always used the constant).
 
 The **delegation ceiling** (`ceiling`, Phase 3A) is applied on top: the offered set is always a subset of the tools the parent granted, and the gate refuses a forced call outside it. A delegated run restores its ceiling from its task's brief on resume — never from the model.
 
@@ -374,6 +385,35 @@ Built-in families (all in `declarations`):
 | Group (member turns only) | `handoff_to`, `ask_agent`, `post_to_group` | target membership checked server-side |
 
 MCP names are `mcp_<slug>_<tool>` so a remote server cannot shadow `write_note`. Cap: 20 MCP tools per run. Descriptions were sanitized at discovery; schemas go through `jsonSchema()` and are size-capped.
+
+### 6.1 When an MCP tool may run without a decision (Phase 3C, Part C)
+
+MCP tools **default to approval-required**. That default is what the spec says, and it is what keeps a remote server from acting on the harness's behalf — but it also meant that a cron routine's harmless inbox read was auto-denied, because an unattended run has nobody to ask.
+
+The default is narrowed in exactly **two** cases (`apps/api/lib/mcp/approval-default.ts`):
+
+| Basis | What it means | When it applies |
+|---|---|---|
+| `high-risk` | the tool always needs approval | `risk_level = high` — never narrowed |
+| `user-setting` | the user decided for this agent | the per-agent permission row carries an **explicit** `approval_override` |
+| `verified-read-only` | the server could vouch for the tool | a **verified** server's `readOnlyHint` annotation **and** the risk classifier's own verdict is low risk |
+| `catalog-default` | nobody has a stronger claim | the tool's catalog default stands (approval required) |
+
+The precedence is: **high risk → the user's setting → the verified read-only signal → the catalog default**. A user's setting always wins, in both directions (they can require approval for a read, and they can mark a write no-approval — their call, recorded).
+
+What is **never** auto-trusted:
+
+- a tool's **name** or **description** (a remote server writes its own prose — a tool called `read_messages` may be anything);
+- an **unverified** server's `readOnlyHint`;
+- a **mutating** tool whose classifier disagrees with the annotation;
+- a tool whose `risk_level` is not low;
+- a seeded permission row (attaching an integration writes one per tool with the catalog default — that is not a user choice, so it lives in `approval_override = NULL` and does not freeze the server's judgement).
+
+The server's annotations are cached at discovery (`mcp_tools.annotations`) so a later run can re-derive the classifier's verdict without asking the server again. The annotations are **claims**, never decisions.
+
+A tool that runs without a decision records an **`approval_waived`** run event (`{tool, server, basis, reason}`), so the timeline says which rule applied. The mobile run screen renders it.
+
+The per-agent permission UI writes the override: `PUT /api/mcp/agents/[agentId]/tools` takes an optional `approvalRequired`; **present** means an explicit decision (`approval_override`), **absent** means "keep what the user chose" — an enabled-only toggle must never freeze the server's judgement. `GET` returns the effective `approvalRequired` plus `approvalBasis` / `approvalReason`.
 
 Ordinary chat **must not** reuse graph declarations as-is. `buildMcpChatTools` attaches `execute` and a grant consume:
 
@@ -474,9 +514,10 @@ flowchart LR
 
 - **One row per proposal, one shared `batch_id`** (`0028`), a **single park** and **one push** for the whole batch — never one card per child. Rows outside a batch keep `batch_id NULL` and behave exactly as before.
 - **`verify` sees the proposals** in its prompt and may answer with `FLAG: <digest>` lines; only digests the round actually holds are accepted (`parseFlaggedDigests`). Flagged rows are stored `flagged = true` (`0029`): **shown on the card, never decidable, never executed**.
-- **Before the card is built, the deterministic safeguards run in code** (`lib/agent/batch-safeguards.ts`, never in a prompt): the tool schema plus size caps (16 KiB per field, 64 KiB per args) drop a proposal and report it as **one run event**; the per-tool target extraction (`send_email` → to/cc/bcc, `fetch_page` → url, plus a generic target-key fallback) finds each outbound target; a target **absent from the round's recorded research** (the children's answers + the verifier's notes) is flagged `target_not_in_research`, a target **shared by two proposals** is flagged `duplicate_target` on every proposal that carries it, and the batch is capped at 25 items. An empty corpus is **not** a pass — omitting the evidence is exactly what the check exists to catch. A proposal with no outbound target is never provenance-flagged.
-- **The flag reason rides in the row's `reason`** as a trailing `[flag:…]` marker (no migration): `flagged` with **no** marker = the verifier's verdict (never decidable, never executed); `flagged` **with** a marker = a deterministic flag (shown with its reason, individually decidable as the user's override, excluded from approve-all). When both apply, the verifier wins and no marker is written.
-- **`GET /api/approvals/batch/:batchId`** returns each item's **exact stored args** (never re-derived from model output), rationale, status, the **extracted targets** and the flag reason, with `items` (decidable) split from `flagged` (the verifier's).
+- **Before the card is built, the deterministic safeguards run in code** (`lib/agent/batch-safeguards.ts`, never in a prompt): the tool schema plus size caps (16 KiB per field, 64 KiB per args) drop a proposal and report it as **one run event**; the per-tool target extraction (`send_email` → to/cc/bcc, `fetch_page` → url, plus a generic target-key fallback) finds each outbound target; a target **absent from the round's recorded research** is flagged `target_not_in_research`, a target **shared by two proposals** is flagged `duplicate_target` on every proposal that carries it, and the batch is capped at 25 items. An empty corpus is **not** a pass — omitting the evidence is exactly what the check exists to catch. A proposal with no outbound target is never provenance-flagged.
+- **The corpus is the raw output of the tools that fetched the data** (Phase 3C, A1) — never a child's summary, a rationale or any model text. At execution time the graph extracts the candidate targets from each tool result (`lib/agent/provenance.ts`): the built-in `fetch_page` / `web_search` and **read-only** MCP tools contribute; a mutating MCP tool's output does not. Only the **extracted candidates** are stored (on the child's `work_task.result.observed_targets`, capped) — never a page body. The comparison is **exact after normalization** (lowercased, `mailto:` stripped, punctuation and whitespace trimmed, phone formats normalized, URL host lowercased) — never a substring match. A target that appears only in the model's wording is flagged; a target the raw page carried is not.
+- **The flag is typed, not free text** (Phase 3C, A2). The row carries `approvals.flags` — a jsonb array of `{code, detail?}` with a closed code set (`target_not_in_research`, `duplicate_target`, `verifier_flagged`). `flagged` stays as the boolean "this row is held back". A deterministically flagged row (`target_not_in_research`, `duplicate_target`) is **individually decidable** — the user's override — and is excluded from approve-all; a `verifier_flagged` row is never decidable and never executed. A row written by an older server (a trailing `[flag:…]` marker in `reason`, no typed flag) still renders its flag — the legacy marker is read as a **fallback only**, and the marker is no longer written.
+- **`GET /api/approvals/batch/:batchId`** returns each item's **exact stored args** (never re-derived from model output), rationale, status, the **extracted targets** and the **typed flags**, with `items` (decidable) split from `flagged` (the verifier's).
 - **`POST /api/approvals/batch/:batchId`** decides per item (`approve`/`deny`) and/or `all`: validated atomically (one unknown/foreign/verifier-flagged id rejects the whole request and writes nothing), owner-scoped (404), an item past its **24 h TTL** is stored `expired` (approving too late never approves), an already-decided item keeps its decision (idempotent replay), and the run resumes (`approval/decided`) **only when this request closed the batch**. This is the **only** path that decides a batch item — the single-item endpoint answers 409.
 - **`all: "approve"` needs a `confirm`** — `{ count, distinctTargets }` of the unflagged items *still pending* (what approve-all will approve). The server recomputes both from the stored rows and rejects a mismatch (`400`); a request that would approve nothing (a replay of an already-decided batch) has nothing to confirm and stays idempotent. `all` never covers a flagged row.
 - On resume the approved items become the tool round's `pendingCalls` **in proposal order with the exact stored args**, and run through the **same `tool_gate` → `tool_exec`** as any other run: ceiling + forbidden tools checked first, `K` + consume-after-effect (§8), one execution per `args_digest`. Denied and expired items are skipped; a **verifier**-flagged item is skipped; a **deterministic**-flagged item the user overrode executes — that one item only.
@@ -663,6 +704,9 @@ apps/api/lib/agent/
   state.ts            AgentState annotations + caps
   supervisor.ts       delegate / fan_out / verify / approve_actions / merge
   proposals.ts        the child's proposed actions (accept, dedupe, cap, store)
+  provenance.ts      the candidate targets extracted from raw tool output
+  targets.ts         the target normalization (exact, never a substring)
+  late-tools.ts      the late-round MCP set and its count cap
   approval-batch.ts   raise one batch, the card view, decide it atomically
   batch-safeguards.ts the pre-card checks: schema + size, targets, provenance/duplicate flags
   batch-sweep.ts      the one expiry sweep that resumes a fully-decided batch
@@ -691,6 +735,7 @@ apps/api/lib/policy/         the central permission policy
 
 apps/api/lib/inngest/{client,events,functions}.ts
 apps/api/lib/mcp/{tools-loader,chat-tools}.ts
+apps/api/lib/mcp/approval-default.ts   the MCP approval decision (the user's setting, the verified read-only signal)
 apps/api/lib/chat/{stream,approval-grant}.ts
 apps/api/lib/approvals.ts
 apps/api/lib/approval-digest.ts   canonical args digest (durable + chat)
@@ -725,9 +770,10 @@ apps/api/app/api/chat/...
 14. **A delegated child may not start background work.** `start_background_run` is forbidden to every run with a parent (the declaration is filtered out and the gate refuses a forced call).
 15. **The root outcome is server-owned.** `completed` / `awaiting_review` / `failed` come from the task's criteria and the verifier's verdict — never from the model's answer.
 16. **A child never opens an approval row; a batch is decided in one place.** A delegated child's sensitive call is a proposal (§7.4). The batch is raised once by `approve_actions` and decided only by `POST /api/approvals/batch/:batchId` (the single-item endpoint 409s its rows); the card renders the **exact stored args**, verifier-flagged items are never decidable, and execution runs only approved items through the same gate with consume-after-effect.
-17. **The safeguards are code, never a prompt.** Before a row is raised, `batch-safeguards.ts` validates the schema and the size, extracts the outbound targets and flags a target that is absent from the round's recorded research or shared with another proposal. The flag reason rides in the row's `reason` as a trailing `[flag:…]` marker; a row with **no** marker is the verifier's verdict (never decidable), a row **with** a marker is a deterministic flag (the user's per-item override, out of approve-all).
+17. **The safeguards are code, never a prompt.** Before a row is raised, `batch-safeguards.ts` validates the schema and the size, extracts the outbound targets and flags a target that is absent from the round's recorded research or shared with another proposal. The provenance corpus is built from the **raw output of the tools that fetched the data** — never from a model's summary or rationale — and is compared **exactly** after normalization. The flag is **typed** (`approvals.flags`, a closed code set); a legacy `[flag:…]` marker is read as a fallback only. `target_not_in_research` / `duplicate_target` are the user's per-item override (out of approve-all); `verifier_flagged` is never decidable.
 18. **An unattended run never waits for a human.** A routine fire records its proposals as `not_executed` on the run result and finishes; it raises no row and never parks. Only an interactive run parks on a batch.
 19. **One sweep, never one per item.** The expiry sweep is a single cron that resumes a batch whose rows are all decided or expired; it must never touch a batch with a pending, unexpired item, and it must be idempotent.
+20. **A tool's own prose is not a permission.** An MCP tool may run without a decision only when the **user** set it, or when a **verified** server's `readOnlyHint` agrees with the risk classifier's low-risk verdict. A name, a description, an unverified server's annotation, or a mutating tool's self-description may never lower the default — and a read that ran without a decision records an `approval_waived` event.
 
 ---
 
@@ -745,6 +791,7 @@ tool_call  write_note  → awaiting_approval   (if sensitive)
 node_end   tool_gate
 node_start tool_exec
 node_end   tool_exec
+approval_waived { tool, server, basis, reason }   (an MCP read that needed no decision)
 node_start act_llm { round: 2 }   (or observe / finalize)
 ...
 status = succeeded  result.answer = ...

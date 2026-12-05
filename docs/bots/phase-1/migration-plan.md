@@ -13,14 +13,18 @@ Numbering continues from `0022_run_thread_context.sql`; timestamped files (`2026
 | 5 | `0027_agent_roster.sql` | 3 | delegation roster (ADR §5) |
 | 6 | `0028_approval_batches.sql` | 3B | batch approvals: `approvals.batch_id` + index (**applied**) |
 | 7 | `0029_approval_flags.sql` | 3B | batch item flags: `approvals.flagged` (**applied**) |
-| 8 | `0030_routines_work_task.sql` | 4 | routine → task → run |
-| 9 | `0031_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) |
-| 10 | `0032_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback |
-| 11 | — | 6/7 | no migration expected (only if Q15 needs a marker → `0033_*`) |
+| 8 | `0030_approval_flags_typed.sql` | 3C | batch item flags: `approvals.flags` jsonb (**applied**) |
+| 9 | `0031_mcp_read_only_trust.sql` | 3C | `mcp_tools.annotations` + `agent_mcp_tool_permissions.approval_override` (**applied**) |
+| 10 | `0032_routines_work_task.sql` | 4 | routine → task → run |
+| 11 | `0033_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) |
+| 12 | `0034_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback |
+| 13 | — | 6/7 | no migration expected (only if Q15 needs a marker → `0035_*`) |
 
 > **Phase 2 moves (decided after this plan was written):** step 4 (`0026`, the approval argument binding) is built in **Phase 2**, not Phase 3 (D-A). Step 6 stays Phase 4 but **without** `routines.group_id` — a routine targets a Bot and Phase 4 creates one `work_task` per fire (D-C).
 
 > **Phase 3B moves (decided 2026-12-02):** the batch-approval migrations take `0028` (`approval_batches`) and `0029` (`approval_flags`) — both already applied to the real project, so they cannot be renumbered without a data migration. The Phase 4/5 steps therefore move to `0030`+ (`routines_work_task`, `workspace`, `approvals_drop_legacy_lookup`), and a possible Phase 6/7 marker moves to `0033_*`. **Only the numbering changed** — no step's content, order or risk changed.
+
+> **Phase 3C moves (decided 2026-12-05):** Phase 3C adds two migrations, so the Phase 4/5 steps move once more: `0030` = `approval_flags_typed`, `0031` = `mcp_read_only_trust` (both applied to the real project), `0032` = `routines_work_task`, `0033` = `workspace`, `0034` = `approvals_drop_legacy_lookup`, and a possible Phase 6/7 marker moves to `0035_*`. **Only the numbering changed** — no step's content, order or risk changed.
 
 ---
 
@@ -102,16 +106,33 @@ The RPCs are **not** the whole surface. Verified today: exactly three direct `.f
 - Add `approvals.flagged boolean NOT NULL DEFAULT false`. The `verify` node judges the round's proposals before the lead raises the batch; an item it flags is shown in its own list on the card, is never decidable, and the lead never executes it — whatever the batch decides. Rows raised outside a batch keep the default false.
 - **Reversible:** `alter table approvals drop column if exists flagged;` — the default false means existing rows read as unflagged.
 - **Backfill:** implicit via the default (all existing rows are `false`).
-- **Production risk:** low. The deterministic safeguards of the Phase 3B follow-up need **no** migration of their own — a provenance or duplicate flag rides in the row's `reason` as a trailing `[flag:…]` marker, so a flagged row is still one row with one flag column.
+- **Production risk:** low. The deterministic safeguards of the Phase 3B follow-up need **no** migration of their own — a provenance or duplicate flag rides in the row's `reason` as a trailing `[flag:…]` marker, so a flagged row is still one row with one flag column. (Phase 3C moved those flags to a typed column — see Step 8 — and the marker is now only a read-only fallback for rows written by an older server.)
 
-## Step 8 — `0030_routines_work_task.sql` (Phase 4)
+## Step 8 — `0030_approval_flags_typed.sql` (Phase 3C, A2 — **applied**)
+
+- Add `approvals.flags jsonb NOT NULL DEFAULT '[]'::jsonb`. The typed flags become the source of truth for what the card shows and what may be decided; the old `[flag:…]` marker in `reason` is read only as a fallback for a row written by an older server.
+- The codes are closed and owned by the shared schema: `target_not_in_research`, `duplicate_target` (the user's per-item override — decidable, never included in "approve all") and `verifier_flagged` (never decidable, never executed).
+- **Reversible:** `alter table approvals drop column if exists flags;` — the default `'[]'` means existing rows read as unflagged, and the legacy marker still renders their flag.
+- **Backfill:** the rows whose `reason` carries a marker get that code; a `flagged` row without a marker becomes `verifier_flagged` (that is what it meant). Idempotent — a re-run only touches rows with an empty flag list.
+- **Production risk:** low. The column is additive with a constant default (no table rewrite on a hot table), and the readers tolerate both shapes. Risk is *code* ordering: deploy the tolerant reader first, then the writer.
+
+## Step 9 — `0031_mcp_read_only_trust.sql` (Phase 3C, Part C — **applied**)
+
+- Add `mcp_tools.annotations jsonb` (the server's MCP tool annotations — `readOnlyHint`, `destructiveHint`, … — cached at discovery) and `agent_mcp_tool_permissions.approval_override boolean` (the user's *explicit* decision: `TRUE` = approval required, `FALSE` = no approval, `NULL` = no choice).
+- The annotations are **untrusted claims**: a claim, never a decision. They are stored so the trusted signal can point at something the server actually said, and so a later run can re-derive the classifier's verdict without asking the server again.
+- The override column exists because attaching an integration **seeds** a permission row per tool with the catalog default: the mere existence of a row must not be read as "the user chose this", or every server judgement would be frozen at attach time.
+- **Reversible:** `alter table mcp_tools drop column if exists annotations; alter table agent_mcp_tool_permissions drop column if exists approval_override;` — the defaults stay as they are; re-discovery restores them.
+- **Backfill:** (a) a permission row whose `approval_required` differs from the tool's then-current `approval_required_default` was changed by the user → it becomes an explicit override (this runs *before* the defaults are reset, so it compares against the defaults the rows were seeded with); (b) every catalog row without a read-only annotation goes back to approval-required — a name or a description is not a signal. Idempotent: a re-run never re-arms a trusted row (the annotation check still holds).
+- **Production risk:** low for the schema; the *behavioral* risk is the catalog default moving. A tool that used to be approval-free because its name looked like a read is approval-required again until the next discovery stores a real annotation — the safe direction. Mandatory check: `select count(*) from mcp_tools where approval_required_default = false` must be 0 right after the backfill, and every tool whose `annotations ->> 'readOnlyHint' = 'true'` must be re-discovered before it can run without approval.
+
+## Step 10 — `0032_routines_work_task.sql` (Phase 4)
 
 - Behavior-only change in `fireRoutine` (`scheduler.ts:116`): insert `work_task` first, then the run with `work_task_id`. **No `routines.group_id`** (D-C): a routine targets a Bot; Phase 4 creates one `work_task` per fire.
 - **Reversible:** code revert (no column is added).
 - **Backfill:** none — past routine runs stay task-less.
 - **Production risk:** the unique `(routine_id, scheduled_for)` idempotency anchor (`scheduler.ts:150-172`) must stay on `agent_runs`. Creating a task *before* the run introduces a failure window (task created, run insert fails) — create both in one transaction or accept an orphan `pending` task swept by a status-timeout. Test: `check-routines.ts` scenario 5 (exactly-once fire) must stay green.
 
-## Step 9 — `0031_workspace.sql` (Phase 5)
+## Step 11 — `0033_workspace.sql` (Phase 5)
 
 - Create private bucket `workspace` + bucket policies mirroring `0002:81-89` / `0011:14-22` (foldername[1] = uid), `workspace_files` table with **select-only RLS** (`data-model.md` §3), `notify pgrst`.
 - **Revoke DML** on `workspace_files` from `authenticated, anon` — `status='kept'` means the file passed the run-end Review Files approval (a gated sensitive action); a client-side update would bypass that gate, and a client-side delete would erase the review trail.
@@ -120,15 +141,15 @@ The RPCs are **not** the whole surface. Verified today: exactly three direct `.f
 - **Backfill:** none (no workspace exists).
 - **Production risk:** storage RLS mistakes are the classic silent failure — a permissive policy exposes objects cross-user. Mandatory tests: (a) user A cannot `GET` user B's object path (same style as the existing bucket policies); (b) a user-JWT client cannot `update`/`delete` `workspace_files` rows (`42501`); (c) `status` can only become `kept` through the approval path (service role). Second risk: Free-tier 1 GB — the purge job must run before real traffic, else writes start failing mid-run (assessment R-4).
 
-## Step 10 — `0032_approvals_drop_legacy_lookup.sql` (Phase 5, after Step 4 + TTL drain)
+## Step 12 — `0034_approvals_drop_legacy_lookup.sql` (Phase 5, after Step 4 + TTL drain)
 
 - Drop the `args_digest is null` fallback path in code; optionally backfill digests for decided rows if audit queries need it (not required).
 - **Precondition check:** `select count(*) from approvals where status='pending' and args_digest is null` = 0.
 - **Reversible:** code revert only.
 
-## Step 11 — Phase 6/7 (no migrations expected)
+## Step 13 — Phase 6/7 (no migrations expected)
 
-Frontend screens and hardening read existing data. Only if Q15 (review inbox for routines) needs a marker column would a `0033_*` appear — decide then.
+Frontend screens and hardening read existing data. Only if Q15 (review inbox for routines) needs a marker column would a `0035_*` appear — decide then.
 
 ---
 
@@ -142,10 +163,12 @@ Frontend screens and hardening read existing data. Only if Q15 (review inbox for
 | 2 | Slow alter on hot `agent_runs` | nullable/no-default only; never NOT NULL |
 | 3 | RPC callers break mid-deploy | additive params; verify `recall_memory`/`search_notes` after |
 | 3 | **Bot/task memory leaks into user-level lists** (raw selects skip the predicate) | the 14-row access-path table in Step 3a; checklist 2.3 + 2.8 isolation tests |
-| 4/10 | Approval lookup reads wrong row / consume races | NULL-tolerant readers first; cleanup only after TTL drain; consume is a conditional update |
+| 4/12 | Approval lookup reads wrong row / consume races | NULL-tolerant readers first; cleanup only after TTL drain; consume is a conditional update |
 | 5 | Supervisor silently loses its specialist pool | roster-empty = open pool; two-direction test |
 | 6/7 | A batch row's `batch_id`/`flagged` misread → the card splits, or a flagged item becomes decidable | nullable `batch_id` (rows outside a batch behave exactly as before); `flagged` NOT NULL DEFAULT false; the flags ride in the row's `reason`, so the safeguards need no migration of their own |
-| 8 | Duplicate routine occurrences | keep unique `(routine_id, scheduled_for)`; keep `check-routines.ts` green |
-| 9 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; purge job before traffic |
+| 8 | A typed flag is misread → a held-back item becomes decidable | closed code set in the shared schema; the reader tolerates the legacy marker; `verifier_flagged` is never decidable |
+| 9 | The approval default moves → a mutating tool runs unattended | the default only ever moves to *more* approval; a tool runs without approval only with a verified server's `readOnlyHint` **and** a low-risk classifier verdict **and** no user override; the user's explicit choice always wins |
+| 10 | Duplicate routine occurrences | keep unique `(routine_id, scheduled_for)`; keep `check-routines.ts` green |
+| 11 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; purge job before traffic |
 
-Rollback per step is dropping the added column/table/policy — no data is destroyed by any reversal except Step 7's bucket drop (documented above).
+Rollback per step is dropping the added column/table/policy — no data is destroyed by any reversal except Step 11's bucket drop (documented above).

@@ -14,7 +14,7 @@ Source verification behind every question is in `assessment.md`; architecture tr
 | **Q4** | Child approval mode | **DECIDED (addendum):** `gate` when user-initiated, `deny`/`queue` when unattended; surfacing in ADR §7 |
 | **Q5** | Batch approval shape | **DECIDED (Phase 3B):** one approval row per item sharing a `batch_id`; batch-scoped decision endpoint with per-item decisions + approve-all |
 | **Q6** | Memory extraction for durable runs | Open (Phase 3) |
-| **Q7** | MCP tools after round 2 | Open (Phase 3) |
+| **Q7** | MCP tools after round 2 | **DECIDED (Phase 3C):** brief-driven, count-capped — the full set in rounds 0–1, then `CORE_TOOLS` plus the named+enabled+in-ceiling MCP tools, capped at 8 (hard max 12) |
 | **Q8** | General chat routing | **Revised by ADR §1** — delegating chat turns use the supervisor graph, not `runGroup` |
 | **Q9** | Non-private file reads across group members | Open (Phase 5) |
 | **Q10** | Linking existing `tasks` / past runs to `work_tasks` | **DECIDED (addendum): no backfill** |
@@ -153,14 +153,16 @@ Still open on the **mechanism** (digest column vs. reusing `chat_approval_grants
 **Recommendation:** A at run completion, scoped `bot`/`task`, with promotion to `user` still explicit.
 **Blocking:** Phase 2 schema is scope-ready either way (task 2.3); the trigger itself is Phase 3.
 
-### Q7 — MCP tools after round 2 (late-round cutoff)
+### Q7 — MCP tools after round 2 (late-round cutoff) — **DECIDED (Phase 3C): brief-driven, count-capped**
+
 **Context:** `toolsForStep` offers the full set only in rounds 0–1 of each step; from round 2 only `CORE_TOOLS` = `web_search, fetch_page, search_notes, read_note, load_skill` (`graph.ts:121,133-166`) — all MCP, group, task and calendar tools disappear mid-step. Probably an accidental consequence of the original design, but it bounds long tool chains.
 **Options:**
 - **A:** Add MCP tools to the late-round set when the Bot's brief/skills name them (bounded by count).
 - **B:** Keep cutoff but raise `MAX_TOOL_ROUNDS_PER_STEP` — more rounds, more tokens, same cliff.
 - **C:** Keep as-is and document — a Bot delegated an MCP-heavy task fails after round 2 with no clear reason.
-**Recommendation:** A, count-capped, off by default until measured.
-**Blocking:** Phase 3 (task 3.15).
+**Decision:** A, count-capped, on by default. From round 2 on, a late-round MCP tool is offered only when **all** of these hold: it is named in the task brief's `allowed_tools` (a delegated child) or in the agent's own enabled MCP set (not delegated), it passes the delegation ceiling, it is enabled for the agent, and it is not blocked by any permission. The late-round set is capped at **8** tools by default (`MCP_LATE_ROUND_CAP`), with a hard maximum of 12; the cap truncates deterministically in the MCP runtime's own order (`loadAgentMcpTools` sorts the no-approval tools first, then by `serverSlug:name`) and then by the brief's order. A skill may only **narrow** the set — it can never add a tool the brief did not allow. The final round of a step offers no tools at all. Group tools remain always-on.
+**Also decided here:** `max_tool_rounds` was in the brief but never enforced end-to-end (the graph always used `MAX_TOOL_ROUNDS_PER_STEP = 4`); it is now plumbed through `runPolicy` into the graph, so a brief can shorten a step's tool rounds.
+**Blocking:** closed — Phase 3C, Part B.
 
 ### Q9 — Non-private file reads across group members
 **Context:** `workspace_files.private` mirrors `private_ok` intent (data-model §3), but storage bucket RLS is strictly per-user (`foldername[1] = auth.uid()`, `0002:81-89`) — a group member Bot cannot read another member's non-private object through RLS at all.
