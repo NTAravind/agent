@@ -29,11 +29,25 @@ export type ParsedSkill = {
   name: string;
   description: string;
   tools: string[];
+  /** The skill's own version ("" when the file names none). */
+  version: string;
+  /** Tools the skill may use when they are available — never granted. */
+  optionalTools: string[];
+  /** What the skill expects as input (descriptive). */
+  inputSchema: string;
+  /** What the skill produces (descriptive). */
+  outputFormat: string;
   body: string;
 };
 
 /** Max stored body — skills are instruction bundles, not notes. */
 export const MAX_SKILL_BODY = 40_000;
+
+/** Trims, dedupes and drops the empty entries of a tool list. */
+function normalizeToolList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((entry) => String(entry).trim()).filter(Boolean))];
+}
 
 /**
  * Parses a SKILL.md file. Returns null when the path is not a skill path or
@@ -48,15 +62,17 @@ export function parseSkillFile(path: string, content: string): ParsedSkill | nul
   const parsed = SkillFrontmatterSchema.safeParse(frontmatter ?? {});
   if (!parsed.success) return null;
 
-  const tools = Array.isArray(parsed.data.tools)
-    ? [...new Set(parsed.data.tools.map((entry) => entry.trim()).filter(Boolean))]
-    : [];
-
   return {
     slug,
     name: parsed.data.name.trim(),
     description: parsed.data.description.trim().slice(0, 200),
-    tools,
+    tools: normalizeToolList(parsed.data.tools),
+    // The four optional fields are descriptive metadata (Phase 4, step 3) —
+    // an old skill file simply has none of them.
+    version: (parsed.data.version ?? "").trim(),
+    optionalTools: normalizeToolList(parsed.data.optional_tools),
+    inputSchema: (parsed.data.input_schema ?? "").trim(),
+    outputFormat: (parsed.data.output_format ?? "").trim(),
     body: body.replace(/^\r?\n/, "").trimEnd().slice(0, MAX_SKILL_BODY),
   };
 }
@@ -71,6 +87,10 @@ export function composeSkillFile(input: {
   name: string;
   description: string;
   tools?: string[];
+  version?: string | null;
+  optionalTools?: string[];
+  inputSchema?: string | null;
+  outputFormat?: string | null;
   body?: string;
 }): string {
   const lines = [
@@ -83,6 +103,21 @@ export function composeSkillFile(input: {
     lines.push("tools:");
     for (const entry of tools) lines.push(`  - ${entry}`);
   }
+  // The four optional fields (Phase 4, step 3) are written only when they
+  // carry something — an empty block would be noise in the vault.
+  const version = frontmatterValue(input.version ?? "");
+  if (version) lines.push(`version: ${version}`);
+  const optionalTools = (input.optionalTools ?? [])
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (optionalTools.length > 0) {
+    lines.push("optional_tools:");
+    for (const entry of optionalTools) lines.push(`  - ${entry}`);
+  }
+  const inputSchema = frontmatterValue(input.inputSchema ?? "");
+  if (inputSchema) lines.push(`input_schema: ${inputSchema}`);
+  const outputFormat = frontmatterValue(input.outputFormat ?? "");
+  if (outputFormat) lines.push(`output_format: ${outputFormat}`);
   lines.push("---", "", (input.body ?? "").trim(), "");
   return lines.join("\n");
 }
@@ -106,6 +141,10 @@ export async function upsertSkillIndex(
     name: string;
     description: string;
     tools: string[];
+    version?: string | null;
+    optionalTools?: string[];
+    inputSchema?: string | null;
+    outputFormat?: string | null;
     body: string;
     vaultPath: string;
     gitSha: string;
@@ -121,6 +160,10 @@ export async function upsertSkillIndex(
         description: input.description,
         body: input.body,
         tools: input.tools,
+        version: input.version ?? null,
+        optional_tools: input.optionalTools ?? [],
+        input_schema: input.inputSchema ?? null,
+        output_format: input.outputFormat ?? null,
         vault_path: input.vaultPath,
         git_sha: input.gitSha,
         updated_at: new Date().toISOString(),

@@ -47,6 +47,10 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
     const name = patch.name ?? current.name;
     const description = patch.description ?? current.description;
     const tools = patch.tools ?? current.tools ?? [];
+    const version = patch.version ?? current.version ?? null;
+    const optionalTools = patch.optionalTools ?? current.optional_tools ?? [];
+    const inputSchema = patch.inputSchema ?? current.input_schema ?? null;
+    const outputFormat = patch.outputFormat ?? current.output_format ?? null;
     const body = patch.body ?? current.body;
     const enabled = patch.enabled ?? current.enabled;
     const vaultPath = current.vault_path ?? `skills/${current.slug}/SKILL.md`;
@@ -57,14 +61,27 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       name !== current.name ||
       description !== current.description ||
       body !== current.body ||
-      JSON.stringify(tools) !== JSON.stringify(current.tools ?? []);
+      JSON.stringify(tools) !== JSON.stringify(current.tools ?? []) ||
+      version !== (current.version ?? null) ||
+      JSON.stringify(optionalTools) !== JSON.stringify(current.optional_tools ?? []) ||
+      inputSchema !== (current.input_schema ?? null) ||
+      outputFormat !== (current.output_format ?? null);
 
     let gitSha = current.git_sha;
     let vaultCommitted = false;
     if (isVaultConfigured() && contentChanged) {
       const written = await putVaultFile(
         vaultPath,
-        composeSkillFile({ name, description, tools, body }),
+        composeSkillFile({
+          name,
+          description,
+          tools,
+          version,
+          optionalTools,
+          inputSchema,
+          outputFormat,
+          body,
+        }),
       );
       gitSha = written.sha;
       vaultCommitted = true;
@@ -75,6 +92,10 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       name,
       description,
       tools,
+      version,
+      optionalTools,
+      inputSchema,
+      outputFormat,
       body,
       vaultPath,
       gitSha: gitSha ?? "",

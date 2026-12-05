@@ -15,11 +15,31 @@ export const skillSlugSchema = z
  * Frontmatter of `skills/<slug>/SKILL.md`. `description` is the one-liner the
  * system prompt shows (progressive disclosure); `tools` is an allowlist that
  * can only ever narrow the agent's tool set.
+ *
+ * The four optional fields are **descriptive metadata** (Phase 4, step 3):
+ *
+ * - `version` — the skill's own revision ("1.0.0");
+ * - `optional_tools` — the tools the skill can make do with when they are
+ *   available. They are **never granted**: like `tools`, they may only
+ *   narrow, and a skill never adds a tool the agent does not have;
+ * - `input_schema` — what the skill expects as input;
+ * - `output_format` — what the skill produces.
+ *
+ * Every one of them is optional, so an old skill file keeps parsing exactly
+ * as before.
  */
 export const SkillFrontmatterSchema = z.object({
   name: z.string().min(1).max(80),
   description: z.string().min(1).max(200),
   tools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** The skill's own version ("1.0.0"). */
+  version: z.string().min(1).max(40).optional(),
+  /** Tools the skill may use when they are available — never granted. */
+  optional_tools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** What the skill expects as input (descriptive). */
+  input_schema: z.string().max(2000).optional(),
+  /** What the skill produces (descriptive). */
+  output_format: z.string().max(2000).optional(),
 });
 export type SkillFrontmatter = z.infer<typeof SkillFrontmatterSchema>;
 
@@ -31,6 +51,14 @@ export const SkillSchema = z.object({
   description: z.string(),
   body: z.string(),
   tools: z.array(z.string()),
+  /** The skill's own version (null when the file names none). */
+  version: z.string().nullable().default(null),
+  /** Tools the skill may use when they are available (never granted). */
+  optionalTools: z.array(z.string()).default([]),
+  /** What the skill expects as input (descriptive). */
+  inputSchema: z.string().nullable().default(null),
+  /** What the skill produces (descriptive). */
+  outputFormat: z.string().nullable().default(null),
   vaultPath: z.string().nullable(),
   enabled: z.boolean(),
   /** Agents this skill is assigned to (from agent_skills). */
@@ -46,6 +74,14 @@ export const SkillCreateSchema = z.object({
   description: z.string().min(1).max(200),
   body: z.string().max(40_000).default(""),
   tools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** The skill's own version. */
+  version: z.string().min(1).max(40).optional(),
+  /** Tools the skill may use when they are available — never granted. */
+  optionalTools: z.array(z.string().min(1).max(100)).max(50).optional(),
+  /** What the skill expects as input (descriptive). */
+  inputSchema: z.string().max(2000).optional(),
+  /** What the skill produces (descriptive). */
+  outputFormat: z.string().max(2000).optional(),
   enabled: z.boolean().optional(),
 });
 export type SkillCreate = z.infer<typeof SkillCreateSchema>;

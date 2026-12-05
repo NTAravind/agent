@@ -16,7 +16,7 @@ import { supabaseAdmin } from "@/lib/supabase/server";
  */
 
 export const SKILL_COLUMNS =
-  "id, user_id, slug, name, description, body, tools, vault_path, git_sha, enabled, updated_at";
+  "id, user_id, slug, name, description, body, tools, version, optional_tools, input_schema, output_format, vault_path, git_sha, enabled, updated_at";
 
 export type SkillRow = {
   id: string;
@@ -26,6 +26,14 @@ export type SkillRow = {
   description: string;
   body: string;
   tools: string[] | null;
+  /** The skill's own version (Phase 4, step 3 — null when it names none). */
+  version: string | null;
+  /** Tools the skill may use when they are available — never granted. */
+  optional_tools: string[] | null;
+  /** What the skill expects as input (descriptive). */
+  input_schema: string | null;
+  /** What the skill produces (descriptive). */
+  output_format: string | null;
   vault_path: string | null;
   git_sha: string | null;
   enabled: boolean;
@@ -139,6 +147,10 @@ export function rowToSkill(row: SkillRow, assignedAgentIds: string[]): Skill {
     description: row.description,
     body: row.body,
     tools: row.tools ?? [],
+    version: row.version ?? null,
+    optionalTools: row.optional_tools ?? [],
+    inputSchema: row.input_schema ?? null,
+    outputFormat: row.output_format ?? null,
     vaultPath: row.vault_path,
     enabled: row.enabled,
     assignedAgentIds,
@@ -297,6 +309,13 @@ export function buildSkillTools(context: { userId: string; agentId: string }) {
           name: skill.name,
           description: skill.description,
           tools: skill.tools ?? [],
+          // The descriptive metadata (Phase 4, step 3). `optionalTools` are
+          // tools the skill can make do with when they are available — they
+          // are never granted by the skill itself.
+          version: skill.version ?? null,
+          optionalTools: skill.optional_tools ?? [],
+          inputSchema: skill.input_schema ?? null,
+          outputFormat: skill.output_format ?? null,
           body: skill.body.slice(0, 12_000),
         };
       },

@@ -471,6 +471,13 @@ export async function executeToolCall(
         name: skill.name,
         description: skill.description,
         tools: skill.tools ?? [],
+        // The descriptive metadata (Phase 4, step 3). `optionalTools` are
+        // tools the skill can make do with when they are available — they
+        // are never granted by the skill itself.
+        version: skill.version ?? null,
+        optionalTools: skill.optional_tools ?? [],
+        inputSchema: skill.input_schema ?? null,
+        outputFormat: skill.output_format ?? null,
         body: skill.body.slice(0, 12_000),
       };
     }
