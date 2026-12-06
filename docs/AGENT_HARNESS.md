@@ -85,7 +85,7 @@ async function dispatchRun(input: {
 
 | Trigger | Event / path | Notes |
 |---|---|---|
-| Routine tick | `routine/tick` → `agent/run.requested` | Unique `(routine_id, scheduled_for)`; inherits `approvalMode` |
+| Routine tick | `routine/tick` → `agent/run.requested` | A **work task first**, then the run (`work_task_id`); unique `(routine_id, scheduled_for)`; the routine's own `approvalMode` (`queue` / `deny`) |
 | Approval decision | `approval/decided` | `resumeAgentRun` + `Command({ resume })` |
 | Pause resume / wake | `run/resumed` | `invoke(null)` from checkpoint |
 | Group parent after child | `resumeGroupParentForChild` | Parent stays parked while the child is on an approval |
@@ -459,7 +459,7 @@ sequenceDiagram
   end
 ```
 
-Source of truth is the **row**, not `Command`’s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, some routine fires) never opens a row: a sensitive call is recorded as a **proposal** instead of parking (§7.4). An **unattended** run (a routine fire — scheduled or "Run now") never parks on a batch either: its proposals are recorded as `not_executed` on the run result and the round finishes (§7.4).
+Source of truth is the **row**, not `Command`'s resume value. Expired pending rows are treated as deny. `approvalMode: "deny"` (supervisor children, a routine in `deny` mode) never opens a row: a sensitive call is recorded as a **proposal** instead of parking (§7.4). `approvalMode: "queue"` (a routine in `queue` mode — the unattended default) never opens a row either: a sensitive call is **skipped** and recorded as `not_executed` on the run result, and the round finishes (§7.6).
 
 Sensitive set (`apps/api/lib/approvals.ts`): `write_note`, `delete_task`, `delete_event`, `delete_routine`. Conditional: `update_task` / `update_event` if the row is user-created or unverifiable.
 
@@ -535,6 +535,38 @@ The run screen (`apps/mobile/src/app/run.tsx`) shows **one card per batch**: the
 - **After every decision** the card refetches the batch *and* the run, so the screen shows the state the server actually holds.
 - The card is presentational (batch, error, busy and the confirm step come in as props) and its rules live in a pure module (`apps/mobile/src/lib/approval-batch.ts`), so they can be exercised without a device. The mobile app has no test runner: the tests run on node's own runner with `tsx` and a test-only tsconfig (`apps/mobile/tsconfig.test.json`) that aliases `react-native`, `lucide-react-native` and `expo-symbols` to stubs — `npm test --workspace mobile`.
 
+### 7.6 The unattended routine run (Phase 4, Q3)
+
+A routine is **unattended**: there is nobody to ask, and a parked routine blocks every later occurrence of its own schedule. So the routine's own `approval_mode` decides what a sensitive call does — and the decision is made **once, server-side**:
+
+| Routine mode | Run mode | A sensitive call |
+|---|---|---|
+| `deny` | `deny` | becomes a **proposal** (§7.4) — unchanged |
+| `queue` (default) | `queue` | is **skipped** and recorded as `not_executed` |
+| anything else / missing | `queue` | same — an unattended run must never park |
+
+`routineApprovalMode(mode)` (`lib/agent/dispatch.ts`) is the only mapping, and **both** the fire path (`lib/routines/scheduler.ts`) and the **resume** path (`lib/agent/execute.ts` → `resumeExecution`) go through it — a resumed routine run behaves exactly like the one that started it.
+
+In `queue` mode the gate (`lib/agent/graph.ts`, `makeToolNodes`) does **not** interrupt:
+
+1. the call is accepted against the **same** acceptance rules a proposal goes through (the ceiling + the tool's own schema), so a call that could not have been recorded is reported, never silently dropped;
+2. it is recorded on the run result as `not_executed` — `{tool, args, args_digest, rationale}` — with the **exact** tool and arguments;
+3. a `run_events` entry (`message`) says what happened, and the model is told ("recorded as NOT EXECUTED and did not run — do not retry it"), so it re-plans instead of retrying;
+4. the run **continues**. No `approvals` row is opened, the run is never `awaiting_approval`, and it never parks.
+
+The **supervisor** path behaves the same way one level up: `approve_actions` in an unattended round raises no batch and records the round's proposals as `not_executed` (§7.4).
+
+**The occurrence is the unit of work.** A routine fire creates a **work task first**, then the run that points at it (`agent_runs.work_task_id`):
+
+- the task's `client_request_id` is `routine:{routine_id}:{scheduled_for}` — the **occurrence**, not the goal, so a retried fire reuses the task it created the first time;
+- the task carries the routine's prompt as its `objective`, the routine's thread as its `conversation_id` and the routine's `agent_id` — all from the server's own context, never from the model;
+- the task's brief carries `caps.max_revisions: 0` — an occurrence is **one attempt**; the schedule is the retry mechanism (the next occurrence is a new task);
+- a failed occurrence leaves the task `failed`; three consecutive failures auto-pause the routine.
+
+**The outcome is booked once.** `handleRoutineOutcome` claims the occurrence through a `run_events` marker (`routine_outcome`) before it posts the summary, resets the failure streak and pushes — so a retried bookkeeping step never repeats them (the push is sent **once**). The push body carries the run's summary line and the count of the items that were not executed; one tap opens the run (`/run?id=<runId>`).
+
+The history (`GET /api/routines/:id/runs` → `lib/routines/history.ts`) reads the chain over the tables that already exist — **no new table**: routine → task → run → children, plus the `not_executed` items.
+
 ---
 
 ## 8. Supervisor graph
@@ -548,6 +580,16 @@ START → delegate → fan_out → verify → approve_actions → (tool_gate →
 The supervisor is the **only** delegation engine (ADR §1): delegation = creating a child `work_tasks` row + a child run, and it happens only in `delegate` / `fan_out`. The group graph hands off between members; the agent graph never delegates. A unit test reads the sources and fails if a second delegation path appears.
 
 **`delegate`** — one structured call proposes the stages and one brief per child. The server owns everything the model may not decide: the ceiling, the caps, the memory references (only the ones the parent could read) and the step limits. The roster decides the pool (`agent_roster`; an empty roster keeps the legacy open pool). A refusal (a Bot outside the roster, an unknown stage, a duplicate) and a cap violation are **run events**, never a silent drop. The lead's own task is created here and linked to the lead run.
+
+**Capability cards (Phase 4)** — the delegate prompt carries **one card per Bot of the pool** (the rostered Bots, or the legacy open pool when the roster is empty). A card is built from a fixed column list (`lib/agent/capability.ts`):
+
+| The card carries | The card never carries |
+|---|---|
+| the Bot's **name** and **role** | its `system_prompt` |
+| its **skills** — slug + one-line description (the body is loaded on demand through `load_skill`) | any **memory** |
+| a **short tool summary** — the core built-ins, the count of the task/schedule tools, and the Bot's own MCP tools | any **non-rostered Bot** |
+
+The same cards drive the **capability refusal**: a delegation whose brief names a skill or a tool the target Bot does not have is refused **server-side**, with a run event of its own — `refusalKind: "capability"`, distinct from the **access** refusal (`refusalKind: "access"`) of a Bot that is not in the pool at all. The check runs only when a card **exists** for the target: a transient read failure must never refuse a delegation.
 
 **`fan_out`** — runs the plan **stage by stage**: stage *k+1* starts only when every child of the earlier stages is terminal. Within a stage the children run in **waves of ≤ 4** (`Promise.allSettled`). Each child is:
 
@@ -713,6 +755,7 @@ apps/api/lib/agent/
   delegation.ts       the pure plan (stages, children, index, refusals)
   delegation-runtime.ts  stage-by-stage execution (waves, revisions, skips)
   delegation-outcome.ts  verification verdict → completion criteria → outcome
+  capability.ts       the capability cards + the capability refusal
   brief.ts            the structured child brief (ceiling, caps, memory refs)
   roster.ts           the roster-aware specialist pool
   group.ts            route / agent_turn / finalize
@@ -745,6 +788,8 @@ apps/api/app/api/approvals/batch/[batchId]/route.ts   the batch card GET + the o
 apps/mobile/src/components/approval-batch-card.tsx    the batch card (presentational)
 apps/mobile/src/lib/approval-batch.ts                 the card's pure rules (the approve-all scope)
 apps/api/lib/work-tasks/          status writer + storage + the run→task sync
+apps/api/lib/routines/             the scheduler (fire, outcome), the store, the run history
+apps/api/lib/skills/starter.ts     the six starter skills + the opt-in seed
 apps/api/lib/models/{fallback,generate,registry,capability}.ts
 apps/api/app/api/agents/run/route.ts
 apps/api/app/api/chat/...
@@ -774,6 +819,9 @@ apps/api/app/api/chat/...
 18. **An unattended run never waits for a human.** A routine fire records its proposals as `not_executed` on the run result and finishes; it raises no row and never parks. Only an interactive run parks on a batch.
 19. **One sweep, never one per item.** The expiry sweep is a single cron that resumes a batch whose rows are all decided or expired; it must never touch a batch with a pending, unexpired item, and it must be idempotent.
 20. **A tool's own prose is not a permission.** An MCP tool may run without a decision only when the **user** set it, or when a **verified** server's `readOnlyHint` agrees with the risk classifier's low-risk verdict. A name, a description, an unverified server's annotation, or a mutating tool's self-description may never lower the default — and a read that ran without a decision records an `approval_waived` event.
+21. **A routine occurrence is a task first.** The task is created before the run, its id is the occurrence (`routine:{routine_id}:{scheduled_for}`), and the run points at it. A retried fire reuses the task; the unique `(routine_id, scheduled_for)` still rejects the duplicate run.
+22. **A capability card is a whitelist of knowledge, not of access.** It carries name, role, skill names + descriptions and a tool summary — never a `system_prompt`, never memory, never a Bot outside the pool. A delegation the target Bot cannot do is refused as a **capability** refusal, distinct from the **access** refusal of a Bot outside the pool.
+23. **Skills only narrow.** The new frontmatter fields (`optional_tools`, `input_schema`, `output_format`) are **descriptive**; only `tools` intersects with the offered set.
 
 ---
 
