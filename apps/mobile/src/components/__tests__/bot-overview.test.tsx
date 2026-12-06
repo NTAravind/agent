@@ -231,3 +231,36 @@ describe('the Bot overview — a failure', () => {
     assert.match(markup, /Awaiting your review/);
   });
 });
+
+describe('the Bot overview — work that has not started', () => {
+  it('says that the task has not started — it never says it is running', () => {
+    const { markup } = render({
+      ...LIVE,
+      // No specialists — so the word "running" could only come from the task.
+      activeSpecialists: [],
+      currentTask: { ...LIVE.currentTask!, status: 'pending' },
+    });
+
+    assert.match(markup, /Not started/);
+    assert.doesNotMatch(markup, /Running/);
+  });
+
+  it('says that a queued specialist is queued', () => {
+    const { markup } = render({
+      ...LIVE,
+      activeSpecialists: [
+        {
+          runId: RUN,
+          goal: 'Collect the quotes',
+          status: 'queued',
+          agent: BOT,
+          taskId: TASK,
+          startedAt: null,
+        },
+      ],
+    });
+
+    assert.match(markup, /Queued/);
+    assert.doesNotMatch(markup, /Succeeded/);
+  });
+});

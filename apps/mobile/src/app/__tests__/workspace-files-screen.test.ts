@@ -57,8 +57,17 @@ describe('the workspace files screen', () => {
 
   it('shows the disabled state instead of an empty list', () => {
     const screen = source('workspace/files.tsx');
+    const notice = source('../components/workspace-files-list.tsx');
 
     assert.ok(screen.includes('enabled === false'), 'the screen knows the workspace is off');
-    assert.ok(screen.includes('The workspace is switched off.'), 'and says so');
+    assert.ok(screen.includes('WorkspaceDisabledNotice'), 'and shows the notice');
+    assert.ok(
+      notice.includes('The workspace is switched off.'),
+      'the notice says so',
+    );
+    assert.ok(
+      screen.includes('enabled === true && !loading && files.length === 0'),
+      'the empty list belongs to an enabled workspace, never to a disabled one',
+    );
   });
 });

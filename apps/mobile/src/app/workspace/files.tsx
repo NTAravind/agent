@@ -9,7 +9,7 @@ import { ChevronLeft } from 'lucide-react-native';
 import { AppHeader, useHeaderInset } from '@/components/app-header';
 import { GroupedCard, InlineError, RoundButton } from '@/components/design-system';
 import { WorkspaceFileContentView } from '@/components/workspace-file-content';
-import { WorkspaceFilesList } from '@/components/workspace-files-list';
+import { WorkspaceDisabledNotice, WorkspaceFilesList } from '@/components/workspace-files-list';
 import { colors, space, typography } from '@/theme';
 import { deleteWorkspaceFile, fetchWorkspaceFileContent, fetchWorkspaceFiles } from '@/lib/bot-views';
 import { canShowAsText } from '@/lib/workspace-files';
@@ -184,14 +184,7 @@ export default function WorkspaceFilesScreen() {
           </View>
         ) : null}
 
-        {enabled === false ? (
-          <GroupedCard style={{ paddingVertical: space.lg, gap: space.xs }}>
-            <Text style={typography.body}>The workspace is switched off.</Text>
-            <Text style={styles.hint}>
-              No file can be written or read while it is off — there is nothing to show here.
-            </Text>
-          </GroupedCard>
-        ) : null}
+        {enabled === false ? <WorkspaceDisabledNotice /> : null}
 
         {enabled === true ? (
           <WorkspaceFilesList

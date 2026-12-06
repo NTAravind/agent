@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 
 import type { WorkspaceFile } from '@agent/shared';
 
-import { WorkspaceFilesList } from '@/components/workspace-files-list';
+import { WorkspaceDisabledNotice, WorkspaceFilesList } from '@/components/workspace-files-list';
 import { pressWithLabel, resetRecordedPresses } from '../../../scripts/test-stubs/react-native';
 
 /**
@@ -152,5 +152,15 @@ describe('the workspace files list', () => {
     assert.doesNotMatch(markup, /report\.md/);
     assert.doesNotMatch(markup, /Waiting for your review/);
     assert.doesNotMatch(markup, />Kept</);
+  });
+});
+
+describe('the workspace when it is switched off', () => {
+  it('says that the workspace is off — it never shows an empty list', () => {
+    const markup = renderToStaticMarkup(createElement(WorkspaceDisabledNotice, {}));
+
+    assert.match(markup, /The workspace is switched off\./);
+    assert.match(markup, /nothing to show here/);
+    assert.doesNotMatch(markup, /Your Bots have not written anything/);
   });
 });

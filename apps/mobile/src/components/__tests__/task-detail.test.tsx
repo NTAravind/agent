@@ -228,8 +228,10 @@ describe('the task detail — the result', () => {
   it('shows the calls that were recorded but not run, with their exact args', () => {
     const { markup } = render();
 
+    // The exact words: the calls were **recorded**, never **run**.
     assert.match(markup, /Recorded, not run/);
     assert.match(markup, /never executed/);
+    assert.match(markup, /nothing was sent/);
     assert.match(markup, /mcp_gmail_send_email/);
     // The exact stored arguments — the user sees what would have been sent.
     assert.match(markup, /alice@example\.com/);

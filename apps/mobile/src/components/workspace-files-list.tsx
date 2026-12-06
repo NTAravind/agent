@@ -131,6 +131,24 @@ export function WorkspaceFilesList({
   );
 }
 
+/**
+ * The notice of a workspace that is switched off (Phase 6A, step 6).
+ *
+ * The workspace is off by default and the **server** decides. When it is off
+ * the screen says so — it never shows an empty list, which would read as
+ * "your Bots wrote nothing".
+ */
+export function WorkspaceDisabledNotice() {
+  return (
+    <GroupedCard style={{ paddingVertical: space.lg, gap: space.xs }}>
+      <Text style={typography.body}>The workspace is switched off.</Text>
+      <Text style={styles.hint}>
+        No file can be written or read while it is off — there is nothing to show here.
+      </Text>
+    </GroupedCard>
+  );
+}
+
 /** One file of the list. */
 function WorkspaceFileRow({
   file,
