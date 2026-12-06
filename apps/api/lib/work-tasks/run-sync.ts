@@ -135,6 +135,34 @@ export async function syncRunTask(
     store,
     input.phase === "success" ? { expectedFrom: UNDECIDED_ON_SUCCESS } : {},
   );
+
+  // A run that failed **before its first node** leaves the task `pending`.
+  // The reconciler may only write the transitions it owns, and
+  // `pending → failed` is a **service** transition (the run lifecycle
+  // observes the failure), so the writer applies it here — but only when the
+  // derived status really is `failed` (no revision left). With revisions
+  // left the lead still decides, exactly as before.
+  if (!derived.applied && derived.target === "failed") {
+    const task = await store.get(taskId);
+    if (task?.status === "pending") {
+      const result = await transitionWorkTask(
+        {
+          taskId,
+          to: "failed",
+          expectedFrom: ["pending"],
+          actor: "service",
+        },
+        store,
+      );
+      return {
+        taskId,
+        target: "failed",
+        applied: result.applied,
+        reason: result.reason,
+      };
+    }
+  }
+
   return {
     taskId,
     target: derived.target,

@@ -68,6 +68,10 @@ export const WORK_TASK_TRANSITIONS: Readonly<
     cancelled: ["user"],
     // The lead decides this task is unnecessary before it starts.
     skipped: ["lead"],
+    // The run failed **before its first node** (a routine or a delegated
+    // child that never got going). The task never started, so there is
+    // nothing to revise: the service records the failure (Phase 5A, step 0).
+    failed: ["service"],
   },
   running: {
     // A run parked on an approval.

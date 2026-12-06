@@ -303,7 +303,7 @@ Status is **not** free text and **not** client-writable. It is written by exactl
 
 | From \ To | `pending` | `running` | `awaiting_approval` | `awaiting_review` | `completed` | `failed` | `cancelled` | `skipped` |
 |---|---|---|---|---|---|---|---|---|
-| `pending` | — | ✅ service (first run starts) | — | — | — | — | ✅ user | ✅ lead (the task is unnecessary) |
+| `pending` | — | ✅ service (first run starts) | — | — | — | ✅ service (the run failed **before its first node**) | ✅ user | ✅ lead (the task is unnecessary) |
 | `running` | — | — (idempotent no-op) | ✅ service (a run parked on an approval) | ✅ lead (criteria met, review pending) | ✅ lead (criteria met, verification passed) | ✅ lead (revisions exhausted) / child (its own leaf task) | ✅ user | — |
 | `awaiting_approval` | — | ✅ service (decision made — approve **or** deny; the run continues either way) | — | — | ✅ lead (run reached success after the decision) | ✅ lead | ✅ user | — |
 | `awaiting_review` | — | ✅ lead (revision requested → new run on the same task) | — | — | ✅ lead/user (accepted) | ✅ lead (rejected and no revisions left) | ✅ user | — |
@@ -314,6 +314,7 @@ Status is **not** free text and **not** client-writable. It is written by exactl
 
 Rules encoded above:
 - **`awaiting_approval → running` on *denial* too** — a denied sensitive call does not fail the task; the run logs "DENIED — do not retry" and re-plans (`graph.ts:551-558`).
+- **`pending → failed` is a service observation** (Phase 5A, step 0). A run that failed **before its first node** (a routine occurrence or a delegated child that never got going) leaves the task `pending`, and there is nothing to revise: the service records the failure. It is written **only** when the derived status is really `failed` — with revisions left the lead still decides (§6.2), and the transition is legal for the **service only**: a client (RLS grants SELECT only) and a child (it may only finish its own task) can never use it.
 - **Revisions reuse the task**: `failed → running` and `awaiting_review → running` always pair with a **new run** (`agent_runs.work_task_id` = same task), never with a status-only edit.
 - **`completed`, `cancelled` and `skipped` are terminal** (D-F). Only the user can cancel a live task; the user cannot force-complete a task.
 - `awaiting_review` exists for tasks whose brief requires review (`brief.completion_criteria.review_required`) or that produced deliverables awaiting the Review Files decision (Phase 5).
@@ -355,7 +356,7 @@ One function, `transitionWorkTask(input: { taskId, to, expectedFrom: WorkTaskSta
 | **User** | cancel any live task | API route (service-role write) validates the actor from the session, not from the body |
 | **Lead run** | `running → completed / awaiting_review / failed`, `awaiting_review → running`, `failed → running` (revision), `pending → skipped` | the lead's service call; the run must own the task or have delegated it (`agent_runs.work_task_id` + the parent chain) |
 | **Child run** | `running → completed / failed` for **its own** task only | the child run's service call; a child may not touch the parent or sibling tasks |
-| **Service (automatic)** | `pending → running`, `running → awaiting_approval`, `awaiting_approval → running` | written by the approval/gate path and the reconciler — these are *observations* of run state, not decisions |
+| **Service (automatic)** | `pending → running`, `pending → failed` (a run that failed before its first node), `running → awaiting_approval`, `awaiting_approval → running` | written by the approval/gate path and the reconciler — these are *observations* of run state, not decisions |
 | **Reconciler (automatic)** | the observation transitions plus the derived outcomes (`running → completed / awaiting_review / failed`, `awaiting_approval → completed / failed`, `awaiting_review → completed`) | `reconcileWorkTask` — it derives the target from durable state, so it never revives a failed task (the lead decides that) |
 | **Client (authenticated)** | **none** | RLS grants SELECT only (§2) — any client write fails with `42501` |
 
