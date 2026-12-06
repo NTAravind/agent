@@ -15,9 +15,10 @@ import {
   SectionLabel,
   TextAction,
 } from '@/components/design-system';
-import { colors, radius, space, typography } from '@/theme';
+import { StatusChip } from '@/components/status-chip';
+import { colors, space, typography } from '@/theme';
 import { formatDateTime } from '@/lib/dates';
-import { taskStatusColor, taskStatusLabel } from '@/lib/task-status';
+import { taskStatusLabel } from '@/lib/task-status';
 
 /**
  * The Bot overview (Phase 6A, step 3).
@@ -50,35 +51,6 @@ export type BotOverviewProps = {
   /** Opens the timeline of one run (a specialist). */
   onOpenRun?: (runId: string) => void;
 };
-
-/** The status of a task, as a coloured dot and a word. */
-function StatusChip({ status }: { status: string }) {
-  return (
-    <View
-      style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-        borderRadius: radius.pill,
-        backgroundColor: colors.surfaceRaised,
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-      }}
-    >
-      <View
-        style={{
-          width: 8,
-          height: 8,
-          borderRadius: radius.pill,
-          backgroundColor: taskStatusColor(status),
-        }}
-      />
-      <Text style={{ fontSize: 13, fontWeight: '500', color: colors.textPrimary }}>
-        {taskStatusLabel(status)}
-      </Text>
-    </View>
-  );
-}
 
 /** The progress of the live task — the stage and the finished children. */
 export function taskProgressLine(task: {
@@ -152,7 +124,7 @@ export function BotOverviewSections({
                 icon={Users}
                 title={specialist.agent?.name ?? specialist.goal}
                 subtitle={specialist.goal}
-                trailing={<StatusChip status={specialist.status} />}
+                trailing={<StatusChip status={specialist.status} kind="run" />}
                 onPress={onOpenRun ? () => onOpenRun(specialist.runId) : undefined}
                 isLast={index === overview.activeSpecialists.length - 1}
               />
