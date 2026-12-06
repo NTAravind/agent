@@ -12,7 +12,8 @@
     "perf:report": "node --import tsx scripts/perf-report.ts",
     "check:providers": "tsx scripts/check-providers.ts",
     "check:batch": "node --env-file=.env.local --import tsx scripts/check-batch-live.ts",
-    "check:batch-db": "node --env-file=.env.local --import tsx scripts/check-batch-db.ts"
+    "check:batch-db": "node --env-file=.env.local --import tsx scripts/check-batch-db.ts",
+    "check:workspace-db": "node --env-file=.env.local --import tsx scripts/check-workspace-db.ts"
   },
   "dependencies": {
     "@agent/shared": "*",
