@@ -93,6 +93,8 @@ import {
 } from "@/lib/groups/tools";
 import { filterPrivateTools, privateModelChain } from "@/lib/groups/privacy";
 import type { GroupHandoff, GroupToolContext } from "@/lib/groups/types";
+import { workspaceEnabled } from "@/lib/workspace/config";
+import { WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
 import { measurePerf, withPerfScope } from "@/lib/perf";
 
 /**
@@ -289,6 +291,10 @@ export async function generateObjectWithFallback<SCHEMA extends ZodType>(options
  *
  * Exported for the unit tests: the forbidden-tool rule (a delegated child
  * never sees `start_background_run`) is a contract worth pinning down.
+ *
+ * The workspace tools are only offered when the workspace is switched on
+ * (`WORKSPACE_BACKEND=supabase`) — a disabled workspace must not leave a
+ * model with tools that cannot work.
  */
 export function declarationTools(
   mcp?: McpToolRuntime | null,
@@ -301,7 +307,9 @@ export function declarationTools(
     group
       ? filterPrivateTools(Object.keys(declarations), group.privateAllowed)
       : Object.keys(declarations)
-  ).filter((name) => !forbidden.includes(name));
+  )
+    .filter((name) => !forbidden.includes(name))
+    .filter((name) => workspaceEnabled() || !WORKSPACE_TOOL_NAMES.includes(name as never));
   for (const name of builtinNames) {
     const declaration = declarations[name as keyof typeof declarations];
     tools[name] = tool({

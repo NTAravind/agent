@@ -35,6 +35,12 @@ import {
 } from "@/lib/productivity";
 import { validateCanvasSpec } from "@agent/shared";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import {
+  workspaceToolDeclarations,
+  executeWorkspaceList,
+  executeWorkspaceRead,
+  executeWorkspaceWrite,
+} from "@/lib/workspace/tools";
 
 /**
  * The agent's tool layer, split in two halves:
@@ -312,6 +318,9 @@ export const declarations = {
         .describe("What the background task should achieve, stated on its own."),
     }),
   },
+  // The workspace tools (Phase 5A). They are only offered when the workspace
+  // is switched on (`WORKSPACE_BACKEND=supabase`) — see `declarationTools`.
+  ...workspaceToolDeclarations,
 } as const;
 
 export type ToolName = keyof typeof declarations;
@@ -888,6 +897,25 @@ export async function executeToolCall(
         message:
           "Started in the background — the result will be posted in this conversation when it finishes.",
       };
+    }
+
+    // --- The shared workspace (Phase 5A) ------------------------------------
+    // The path is relative: the server derives the prefix from the run, so a
+    // model can never address another user's or another task's files. The
+    // files are temporary — the user reviews them when the run ends.
+
+    case "ws_write": {
+      const parsed = workspaceToolDeclarations.ws_write.inputSchema.parse(args);
+      return await executeWorkspaceWrite(parsed, context);
+    }
+
+    case "ws_read": {
+      const parsed = workspaceToolDeclarations.ws_read.inputSchema.parse(args);
+      return await executeWorkspaceRead(parsed, context);
+    }
+
+    case "ws_list": {
+      return await executeWorkspaceList(context);
     }
 
     default:

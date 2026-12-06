@@ -6,6 +6,7 @@ import {
   PRIVATE_HANDOFF_BLOCKED,
   buildHandoffBrief,
   handoffAllowedForPrivacy,
+  modelAllowsPrivate,
   privateModelChain,
 } from "@/lib/groups/privacy";
 import type { GroupHandoff, GroupToolContext } from "@/lib/groups/types";
@@ -15,9 +16,10 @@ import { generateTextWithFallback } from "@/lib/models/generate";
 import {
   DEFAULT_FALLBACK_ORDER,
   DEFAULT_MODEL_ID,
-  findRegistryEntry,
 } from "@/lib/models/registry";
 import { supabaseAdmin } from "@/lib/supabase/server";
+
+export { modelAllowsPrivate };
 
 /**
  * Group tools (Phase 11).
@@ -116,12 +118,6 @@ function nestedConsultTools(
 }
 
 /** The model registry is the source of truth for private-context access. */
-export function modelAllowsPrivate(modelId: string): boolean {
-  const entry = findRegistryEntry(modelId);
-  if (entry) return entry.privateOk;
-  return modelId.startsWith("google:");
-}
-
 async function targetModel(member: { model: string | null }): Promise<string> {
   if (member.model) return member.model;
   return (await defaultMobileModel()) ?? DEFAULT_MODEL_ID;

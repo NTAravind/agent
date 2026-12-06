@@ -43,10 +43,37 @@ export const TaskStageSchema = z.object({
 });
 export type TaskStage = z.infer<typeof TaskStageSchema>;
 
-/** One file of the task's workspace manifest. */
-export const TaskWorkspaceEntrySchema = z.object({
-  /** The path inside the task's workspace. */
+/**
+ * One file of a workspace manifest (Phase 5A).
+ *
+ * The manifest is what a handoff carries: **paths and metadata only**, never
+ * the content. A child reads the file itself through `ws_read`, so the bytes
+ * never travel through a brief, a prompt or a run result.
+ */
+export const WorkspaceManifestEntrySchema = z.object({
+  /** The path inside the task's workspace (relative to its root). */
   path: z.string().min(1).max(500),
+  /** The file's media type. */
+  mime: z.string().min(1).max(200).default("text/plain"),
+  /** The size in bytes. */
+  size: z.number().int().min(0).default(0),
+  /** What the file is for — the description the writer gave it. */
+  description: z.string().max(1000).default(""),
+  /** Who wrote it. */
+  author: z.string().max(200).default(""),
+  /** The sha256 of the bytes. */
+  content_hash: z.string().max(128).default(""),
+});
+export type WorkspaceManifestEntry = z.infer<typeof WorkspaceManifestEntrySchema>;
+
+/**
+ * One file of the task's workspace manifest.
+ *
+ * The brief names the files the task expects to read (`kind: "input"`) and
+ * the ones it produces (`kind: "output"`); the manifest metadata of a file
+ * that was actually written rides along in the same entry.
+ */
+export const TaskWorkspaceEntrySchema = WorkspaceManifestEntrySchema.extend({
   /** What the file is for. */
   purpose: z.string().max(500).default(""),
   /** Whether the file is an input, an output or scratch space. */

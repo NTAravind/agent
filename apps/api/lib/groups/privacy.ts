@@ -9,6 +9,8 @@
  * fact: copied private facts are indistinguishable from ordinary prose.
  */
 
+import { findRegistryEntry } from "@/lib/models/registry";
+
 export const PRIVATE_CONTEXT_TOOLS = [
   "search_notes",
   "read_note",
@@ -72,6 +74,19 @@ export function buildHandoffBrief(
 /** True when a serialized brief contains no group summary/context. */
 export function isPrivateSafeBrief(brief: GroupBrief): boolean {
   return !brief.context && !brief.summary;
+}
+
+/**
+ * The model registry is the source of truth for private-context access.
+ *
+ * It lives here (not in the group tools) so every module that needs the
+ * privacy class of a model — the workspace among them — can ask without
+ * pulling the group runtime in.
+ */
+export function modelAllowsPrivate(modelId: string): boolean {
+  const entry = findRegistryEntry(modelId);
+  if (entry) return entry.privateOk;
+  return modelId.startsWith("google:");
 }
 
 /**

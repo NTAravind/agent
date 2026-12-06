@@ -2,6 +2,8 @@ import { loadAgentMcpTools } from "@/lib/mcp/tools-loader";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { declarations } from "@/lib/agent/tools";
 import { CHILD_FORBIDDEN_TOOLS } from "@/lib/policy/tools";
+import { workspaceEnabled } from "@/lib/workspace/config";
+import { WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
 
 /**
  * The capability cards of the delegation pool (checklist 4.3/4.4).
@@ -76,10 +78,19 @@ export const CORE_TOOLS: readonly string[] = [
  *
  * `start_background_run` is excluded: a child may never start durable work
  * of its own (`CHILD_FORBIDDEN_TOOLS`), so a card must not offer it.
+ *
+ * The workspace tools are excluded while the workspace is switched off —
+ * a card must never name a tool the Bot cannot actually call.
  */
-export const CHILD_BUILTIN_TOOLS: readonly string[] = Object.keys(declarations)
-  .filter((name) => !CHILD_FORBIDDEN_TOOLS.includes(name))
-  .sort();
+export function childBuiltinTools(): readonly string[] {
+  return Object.keys(declarations)
+    .filter((name) => !CHILD_FORBIDDEN_TOOLS.includes(name))
+    .filter((name) => workspaceEnabled() || !WORKSPACE_TOOL_NAMES.includes(name as never))
+    .sort();
+}
+
+/** The built-in tools a delegated child may call (read at module load). */
+export const CHILD_BUILTIN_TOOLS: readonly string[] = childBuiltinTools();
 
 /** How a card's tool list is rendered. */
 export function summarizeTools(tools: readonly string[]): string {
@@ -109,7 +120,7 @@ export function buildCapabilityCard(input: {
   remoteTools?: readonly string[];
 }): CapabilityCard {
   const tools = [
-    ...new Set([...CHILD_BUILTIN_TOOLS, ...(input.remoteTools ?? [])]),
+    ...new Set([...childBuiltinTools(), ...(input.remoteTools ?? [])]),
   ].sort();
   return {
     agentId: input.agentId,
