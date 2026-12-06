@@ -141,6 +141,12 @@ export const RunEventTypeSchema = z.enum([
    * user's own setting, or a verified read-only annotation.
    */
   "approval_waived",
+  /**
+   * The outcome of a routine occurrence was booked (Phase 4, step 5). The row
+   * is the marker that keeps a retried bookkeeping step from repeating the
+   * message, the failure streak and the push.
+   */
+  "routine_outcome",
 ]);
 
 export type RunEventType = z.infer<typeof RunEventTypeSchema>;

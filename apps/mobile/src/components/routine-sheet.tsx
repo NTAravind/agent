@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, FlatList, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Spinner } from 'heroui-native';
+import { useRouter } from 'expo-router';
 import { CalendarClock, Pause, Play, Trash2 } from 'lucide-react-native';
 import { SymbolIcon } from '@/components/symbol-icon';
 import type { RoutineSchedule, RoutineWithPreview, Weekday } from '@agent/shared';
@@ -174,6 +175,7 @@ type DetailProps = {
 
 /** The routine drill-down: schedule, next run, pause/resume, edit, runs. */
 export function RoutineDetailSheet({ routine, onClose, onChanged, onRunNow }: DetailProps) {
+  const router = useRouter();
   const [runs, setRuns] = useState<Awaited<ReturnType<typeof fetchRoutineRuns>>>([]);
   const [busy, setBusy] = useState(false);
 
@@ -464,16 +466,44 @@ export function RoutineDetailSheet({ routine, onClose, onChanged, onRunNow }: De
                 {runs.slice(0, 8).map((run, index) => (
                   <View key={run.id}>
                     {index > 0 && <HairlineDivider inset={space.md} />}
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.lg, paddingVertical: space.sm }}>
-                      <Text style={{ flex: 1, fontSize: 13, color: colors.textPrimary }} numberOfLines={1}>
-                        {run.scheduledFor
-                          ? formatDateTime(run.scheduledFor, routine.tz)
-                          : formatDateTime(run.createdAt, routine.tz)}
-                      </Text>
+                    <Pressable
+                      onPress={() => router.push({ pathname: '/run', params: { id: run.id } })}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open the run of ${run.scheduledFor ?? run.createdAt}`}
+                      style={({ pressed }) => [
+                        {
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          paddingHorizontal: space.lg,
+                          paddingVertical: space.sm,
+                          opacity: pressed ? 0.6 : 1,
+                        },
+                      ]}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text style={{ fontSize: 13, color: colors.textPrimary }} numberOfLines={1}>
+                          {run.scheduledFor
+                            ? formatDateTime(run.scheduledFor, routine.tz)
+                            : formatDateTime(run.createdAt, routine.tz)}
+                        </Text>
+                        {/* The chain: routine → task → run → children. */}
+                        {run.taskStatus ? (
+                          <Text style={{ fontSize: 11, color: colors.textTertiary }} numberOfLines={1}>
+                            {`Task ${run.taskStatus}`}
+                            {run.children.length > 0 ? ` · ${run.children.length} specialist run(s)` : ''}
+                          </Text>
+                        ) : null}
+                        {run.notExecutedCount > 0 ? (
+                          <Text style={{ fontSize: 11, color: colors.textTertiary }} numberOfLines={1}>
+                            {`${run.notExecutedCount} item(s) not executed`}
+                          </Text>
+                        ) : null}
+                      </View>
                       <Text style={{ fontSize: 11, fontWeight: '500', color: colors.textSecondary }}>
                         {run.status}
                       </Text>
-                    </View>
+                    </Pressable>
                   </View>
                 ))}
               </GroupedCard>

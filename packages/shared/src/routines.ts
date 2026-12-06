@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { ProposedActionSchema } from "./work-tasks";
+
 /**
  * Routines (Phase 10): a scheduled prompt bound to an agent and a thread.
  *
@@ -87,6 +89,16 @@ export const RoutinePatchSchema = z.object({
 });
 export type RoutinePatch = z.infer<typeof RoutinePatchSchema>;
 
+/** One child of a routine run (the delegation chain). */
+export const RoutineRunChildSchema = z.object({
+  id: z.string().uuid(),
+  agentId: z.string().uuid().nullable(),
+  agentName: z.string().nullable(),
+  goal: z.string(),
+  status: z.string(),
+});
+export type RoutineRunChild = z.infer<typeof RoutineRunChildSchema>;
+
 /** A run triggered by a routine. */
 export const RoutineRunSchema = z.object({
   id: z.string().uuid(),
@@ -98,5 +110,17 @@ export const RoutineRunSchema = z.object({
   scheduledFor: z.string().nullable(),
   createdAt: z.string(),
   finishedAt: z.string().nullable(),
+  /** The work task the occurrence created (Phase 4, step 2). */
+  taskId: z.string().uuid().nullable().default(null),
+  /** The task's status — `failed` after a failed occurrence. */
+  taskStatus: z.string().nullable().default(null),
+  /** The children of the run (the delegation chain). */
+  children: z.array(RoutineRunChildSchema).default([]),
+  /** The items the run proposed but did not execute (Q3). */
+  notExecuted: z.array(ProposedActionSchema).default([]),
+  /** How many items were not executed. */
+  notExecutedCount: z.number().int().default(0),
+  /** The run's summary line (the first line of the answer). */
+  summary: z.string().nullable().default(null),
 });
 export type RoutineRun = z.infer<typeof RoutineRunSchema>;

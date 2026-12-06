@@ -13,6 +13,12 @@ import {
   recordRoutineFailure,
 } from "@/lib/routines/store";
 import { computeNextRuns } from "@/lib/routines/schedule";
+import {
+  notExecutedItems,
+  routinePushBody,
+  routineRunUrl,
+  runSummaryLine,
+} from "@/lib/routines/history";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { syncRunTask } from "@/lib/work-tasks/run-sync";
 import { createWorkTask } from "@/lib/work-tasks/store";
@@ -74,6 +80,55 @@ export function isRoutineTriggerMessage(parts: unknown): boolean {
 /** The text a routine run posts when it finishes (or fails). */
 export function routineResultText(routineName: string, answer: string): string {
   return `**${routineName}**\n\n${answer}`;
+}
+
+/**
+ * The marker of a booked routine outcome (Phase 4, step 5).
+ *
+ * The outcome of one occurrence is booked **once**: the answer in the thread,
+ * the failure streak, the memory extraction and the push. A retried
+ * bookkeeping step must not repeat them — above all it must not send a
+ * second push.
+ *
+ * The marker is a `run_events` row (an existing table — the history needs no
+ * new table): the first booking writes it, every later one finds it and
+ * stops. The check and the write are one step of the same handler, and
+ * Inngest runs the steps of one run in order, so a retry never races
+ * another booking of the same occurrence.
+ */
+export const OUTCOME_BOOKED_EVENT = "routine_outcome";
+
+/**
+ * Claims the outcome of one occurrence.
+ *
+ * Returns true when this call is the one that books the outcome, and false
+ * when the outcome was already booked (a retry).
+ */
+export async function claimRoutineOutcome(
+  runId: string,
+  status: string,
+  client: ReturnType<typeof supabaseAdmin> = supabaseAdmin(),
+): Promise<boolean> {
+  const { data: existing } = await client
+    .from("run_events")
+    .select("id")
+    .eq("run_id", runId)
+    .eq("type", OUTCOME_BOOKED_EVENT)
+    .limit(1);
+  if (existing && existing.length > 0) return false;
+
+  const { error } = await client.from("run_events").insert({
+    run_id: runId,
+    type: OUTCOME_BOOKED_EVENT,
+    payload: { status },
+  });
+  // A failed marker write must not block the outcome — the push may then be
+  // sent twice, which is better than never telling the user.
+  if (error) {
+    console.warn("[routines] could not claim the routine outcome:", error.message);
+    return true;
+  }
+  return true;
 }
 
 /**
@@ -426,6 +481,16 @@ export type RoutineOutcomeDeps = {
   sendMemory?: (event: { threadId: string; userId: string; messageId: string }) => Promise<void>;
   /** The push sender. */
   push?: typeof sendPush;
+  /**
+   * The outcome claim (Phase 4, step 5) — it books the outcome once, so a
+   * retried bookkeeping step never repeats the message, the streak or the
+   * push. Defaults to the `run_events` marker.
+   */
+  claimOutcome?: (
+    runId: string,
+    status: string,
+    client: ReturnType<typeof supabaseAdmin>,
+  ) => Promise<boolean>;
 };
 
 /**
@@ -459,7 +524,10 @@ async function syncRoutineTask(
  * Books the outcome of a routine run: resets the failure streak on success,
  * or counts the failure and auto-pauses after three.
  *
- * The user always learns what happened — the outcome is posted in the thread.
+ * The user always learns what happened — the outcome is posted in the thread
+ * and pushed to their devices. The booking happens **once**: a retried
+ * bookkeeping step finds the marker and stops, so the answer is not posted
+ * twice, the streak is not counted twice and **the push is not sent twice**.
  */
 export async function handleRoutineOutcome(
   runId: string,
@@ -473,6 +541,7 @@ export async function handleRoutineOutcome(
   const postCard = deps.postCard ?? postTaskCompleteCard;
   const sendMemory = deps.sendMemory ?? defaultSendMemory;
   const push = deps.push ?? sendPush;
+  const claim = deps.claimOutcome ?? claimRoutineOutcome;
 
   // The task follows the run: a failed occurrence leaves a `failed` task row,
   // a successful one a `completed` row. The completion card of the task is
@@ -491,7 +560,7 @@ export async function handleRoutineOutcome(
     user_id: string;
     thread_id: string | null;
     routine_id: string | null;
-    result?: { answer?: string } | null;
+    result?: { answer?: string; not_executed?: unknown[] } | null;
   } | null;
 
   if (!row?.routine_id) return;
@@ -512,6 +581,15 @@ export async function handleRoutineOutcome(
 
   if (!routine) return;
   const threadId = row.thread_id ?? routine.thread_id;
+
+  // The outcome is booked once: a retry stops here — before the message, the
+  // streak and the push.
+  if (!(await claim(runId, status, client))) return;
+
+  // What the user is told: the run's summary line and how many items the
+  // unattended run proposed but did not execute (Q3).
+  const summary = runSummaryLine(row.result);
+  const notExecutedCount = notExecutedItems(row.result).length;
 
   if (status === "succeeded") {
     await client
@@ -546,12 +624,15 @@ export async function handleRoutineOutcome(
     await push(routine.user_id, [
       {
         title: routine.name,
-        body: answer ? answer.slice(0, 120) : "The routine finished.",
+        body: routinePushBody(summary, notExecutedCount),
         data: {
           type: "routine",
           routineId: routine.id,
           threadId,
-          url: `/chat?threadId=${threadId}`,
+          runId,
+          // One tap opens the run — its timeline, its children and the items
+          // that were not executed.
+          url: routineRunUrl(runId),
         },
       },
     ]);
@@ -596,7 +677,9 @@ export async function handleRoutineOutcome(
           type: "routine",
           routineId: routine.id,
           threadId,
-          url: `/chat?threadId=${threadId}`,
+          runId,
+          // One tap opens the run — its timeline shows where it stopped.
+          url: routineRunUrl(runId),
         },
       },
     ]);
