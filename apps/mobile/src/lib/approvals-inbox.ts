@@ -5,6 +5,7 @@ import type {
 } from '@agent/shared';
 
 import type { ApprovalBatchItem, ApprovalBatchView } from '@/lib/approval-batch';
+import { formatRelativeAge } from '@/lib/dates';
 
 /**
  * The approvals inbox — the pure rules (Phase 6A, step 5).
@@ -66,14 +67,7 @@ export function formatTtlRemaining(ms: number): string {
 
 /** How long ago the entry was raised, in the user's words. */
 export function formatInboxAge(createdAt: string, now: Date = new Date()): string {
-  const raised = new Date(createdAt).getTime();
-  if (!Number.isFinite(raised)) return '';
-  const age = now.getTime() - raised;
-  if (age < 0) return 'just now';
-  if (age < MINUTE_MS) return 'just now';
-  if (age < HOUR_MS) return `${Math.floor(age / MINUTE_MS)} min ago`;
-  if (age < DAY_MS) return `${Math.floor(age / HOUR_MS)} h ago`;
-  return `${Math.floor(age / DAY_MS)} d ago`;
+  return formatRelativeAge(createdAt, now);
 }
 
 /**

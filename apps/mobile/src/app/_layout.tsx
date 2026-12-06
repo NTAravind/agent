@@ -74,6 +74,7 @@ function Shell() {
       <Stack.Screen name="agents/[id]/tasks" options={{ headerShown: false }} />
       <Stack.Screen name="work-tasks/[id]" options={{ headerShown: false }} />
       <Stack.Screen name="approvals" options={{ headerShown: false }} />
+      <Stack.Screen name="workspace/files" options={{ headerShown: false }} />
       <Stack.Screen name="run" options={{ headerShown: false }} />
       <Stack.Screen name="canvas" options={{ headerShown: false }} />
       <Stack.Screen name="canvas/[id]" options={{ headerShown: false }} />

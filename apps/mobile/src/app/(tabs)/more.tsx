@@ -18,6 +18,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
+  FolderOpen,
   Layers,
   LayoutDashboard,
   ListTodo,
@@ -35,6 +36,7 @@ import { colors, radius, shadow, space } from '@/theme';
 import { apiFetchDebug, ApiRequestError } from '@/lib/api';
 import { useSession } from '@/lib/session';
 import { supabase } from '@/lib/supabase';
+import { useWorkspaceEnabled } from '@/lib/use-workspace-enabled';
 
 /** One row of the More hub. */
 type NavItem = {
@@ -53,6 +55,13 @@ export default function MoreScreen() {
   const [health, setHealth] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * Whether the workspace is switched on (Phase 6A, step 6).
+   *
+   * The hub shows the files entry **only** when the workspace is on — the
+   * server decides, and it says so in the answer that lists the files.
+   */
+  const workspaceEnabled = useWorkspaceEnabled();
 
   useEffect(() => {
     if (!isLoading && !session) {
@@ -131,6 +140,18 @@ export default function MoreScreen() {
           route: '/approvals',
           badge: <ApprovalsBadge />,
         },
+        // The files entry exists only when the workspace is switched on — the
+        // server decides, and it says so in the answer that lists the files.
+        ...(workspaceEnabled
+          ? [
+              {
+                title: 'Files',
+                subtitle: 'What your Bots wrote — and what to keep',
+                icon: FolderOpen,
+                route: '/workspace/files',
+              },
+            ]
+          : []),
       ],
     },
     {

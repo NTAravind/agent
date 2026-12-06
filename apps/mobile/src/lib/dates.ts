@@ -80,6 +80,24 @@ export function formatDateTime(value: string | Date, timeZone = DEFAULT_TIMEZONE
   }).format(typeof value === 'string' ? new Date(value) : value);
 }
 
+/**
+ * How long ago the instant was, in the user's words.
+ *
+ * `just now`, `30 min ago`, `3 h ago`, `2 d ago` — the same words for every
+ * screen, so an approval and a file never say their age differently.
+ */
+export function formatRelativeAge(value: string | Date, now: Date = new Date()): string {
+  const instant = typeof value === 'string' ? new Date(value) : value;
+  const stamp = instant.getTime();
+  if (!Number.isFinite(stamp)) return '';
+
+  const age = now.getTime() - stamp;
+  if (age < 60_000) return 'just now';
+  if (age < 3_600_000) return `${Math.floor(age / 60_000)} min ago`;
+  if (age < 86_400_000) return `${Math.floor(age / 3_600_000)} h ago`;
+  return `${Math.floor(age / 86_400_000)} d ago`;
+}
+
 /** Long header label: `Saturday, 21 November`. */
 export function formatHeaderDate(date = new Date(), timeZone = DEFAULT_TIMEZONE): string {
   return new Intl.DateTimeFormat('en-IN', {
