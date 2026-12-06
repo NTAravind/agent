@@ -1,5 +1,6 @@
 export * from "./agents";
 export * from "./api";
+export * from "./bot-views";
 export * from "./canvas";
 export * from "./dashboard";
 export * from "./chat";

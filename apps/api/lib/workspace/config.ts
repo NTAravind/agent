@@ -29,6 +29,14 @@ export const WORKSPACE_DEFAULTS = {
   userQuotaBytes: 300 * 1024 * 1024,
   /** What one run may write (100 MB). */
   runQuotaBytes: 100 * 1024 * 1024,
+  /**
+   * The largest file the app may **show** (256 KB).
+   *
+   * A file may be written (10 MB) and still be too big to open on a phone —
+   * the file screen then shows its metadata only, never a truncated text that
+   * looks like the whole file.
+   */
+  contentMaxBytes: 256 * 1024,
 } as const;
 
 /** The resolved configuration. */
@@ -43,6 +51,8 @@ export type WorkspaceConfig = {
   userQuotaBytes: number;
   /** What one run may write. */
   runQuotaBytes: number;
+  /** The largest file the app may show. */
+  contentMaxBytes: number;
 };
 
 /** The backend the deployment asked for (null when it asked for none). */
@@ -95,6 +105,10 @@ export function workspaceConfig(): WorkspaceConfig {
     runQuotaBytes: positiveIntEnv(
       "WORKSPACE_RUN_QUOTA_BYTES",
       WORKSPACE_DEFAULTS.runQuotaBytes,
+    ),
+    contentMaxBytes: positiveIntEnv(
+      "WORKSPACE_CONTENT_MAX_BYTES",
+      WORKSPACE_DEFAULTS.contentMaxBytes,
     ),
   };
 }

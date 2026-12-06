@@ -44,7 +44,8 @@ export type ApprovalRow = {
 /** The Supabase client the approval reads/writes use (injectable in tests). */
 export type ApprovalClient = ReturnType<typeof supabaseAdmin>;
 
-const APPROVAL_COLUMNS =
+/** The columns every approval read returns. */
+export const APPROVAL_COLUMNS =
   "id, user_id, run_id, tool_name, args, args_digest, reason, status, consumed_at, decided_at, batch_id, created_at, expires_at, flagged, flags";
 
 

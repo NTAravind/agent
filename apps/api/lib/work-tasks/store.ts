@@ -20,7 +20,8 @@ import type {
  * and performs the conditional update the writer asks for.
  */
 
-const WORK_TASK_COLUMNS =
+/** The columns every work-task read returns. */
+export const WORK_TASK_COLUMNS =
   "id, user_id, agent_id, root_task_id, parent_task_id, stage, depends_on, idempotency_key, conversation_id, routine_id, objective, brief, plan, status, result, completion_criteria, revision_count, started_at, finished_at, created_at, updated_at";
 
 /**
