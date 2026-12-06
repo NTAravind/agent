@@ -3,6 +3,7 @@ import { AlertTriangle, Check, ShieldAlert, X } from 'lucide-react-native';
 
 import { SymbolIcon } from '@/components/symbol-icon';
 import { colors, radius, space, typography } from '@/theme';
+import { taskStatusColor, taskStatusLabel, taskStatusTone } from '@/lib/task-status';
 
 /**
  * The `task-complete` card (Phase 6A, step 2).
@@ -38,41 +39,12 @@ export type TaskCompleteCardProps = {
 
 /** The tone of a status. */
 export function taskCompleteTone(status: string): TaskCompleteTone {
-  switch (status) {
-    case 'completed':
-      return 'success';
-    case 'failed':
-      return 'danger';
-    case 'awaiting_review':
-    case 'awaiting_approval':
-      return 'warning';
-    default:
-      return 'neutral';
-  }
+  return taskStatusTone(status);
 }
 
 /** The status, in words. */
 export function taskCompleteStatusLabel(status: string): string {
-  switch (status) {
-    case 'completed':
-      return 'Completed';
-    case 'failed':
-      return 'Failed';
-    case 'awaiting_review':
-      return 'Awaiting your review';
-    case 'awaiting_approval':
-      return 'Awaiting your approval';
-    case 'cancelled':
-      return 'Stopped';
-    case 'skipped':
-      return 'Skipped';
-    case 'running':
-      return 'Still running';
-    case 'pending':
-      return 'Not started';
-    default:
-      return status.replace(/_/g, ' ');
-  }
+  return taskStatusLabel(status);
 }
 
 /**
@@ -108,20 +80,6 @@ export function taskCompleteHeadline(
   }
 }
 
-/** The colour of a tone. */
-function toneColor(tone: TaskCompleteTone): string {
-  switch (tone) {
-    case 'success':
-      return colors.success;
-    case 'danger':
-      return colors.danger;
-    case 'warning':
-      return colors.mark.amber;
-    default:
-      return colors.textSecondary;
-  }
-}
-
 export function TaskCompleteCard({
   status,
   botName,
@@ -129,9 +87,8 @@ export function TaskCompleteCard({
   onOpenChat,
 }: TaskCompleteCardProps) {
   const tone = taskCompleteTone(status);
-  const color = toneColor(tone);
+  const color = taskStatusColor(status);
   const headline = taskCompleteHeadline(status, botName);
-
   const Icon =
     tone === 'success' ? Check : tone === 'danger' ? X : tone === 'warning' ? AlertTriangle : ShieldAlert;
 

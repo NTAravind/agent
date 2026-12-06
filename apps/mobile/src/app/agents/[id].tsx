@@ -1,5 +1,5 @@
-import type { Agent, RoutineWithPreview } from '@agent/shared';
-import React, { useCallback, useEffect, useState } from 'react';
+import type { Agent, BotOverview, RoutineWithPreview, Skill } from '@agent/shared';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert as RNAlert,
   Modal,
@@ -20,6 +20,7 @@ import {
   FileText,
   MoreHorizontal,
   Plus,
+  Zap,
 } from 'lucide-react-native';
 import { SymbolIcon } from '@/components/symbol-icon';
 
@@ -32,6 +33,7 @@ import {
   type CreatureShape,
 } from '@/components/agent-avatar';
 import { AppHeader, useHeaderInset } from '@/components/app-header';
+import { BotOverviewSections } from '@/components/bot-overview';
 import {
   GroupedCard,
   HairlineDivider,
@@ -49,8 +51,16 @@ import {
   fetchAgents,
   updateAgent,
 } from '@/lib/agents';
+import { fetchBotOverview } from '@/lib/bot-views';
 import { fetchRoutines } from '@/lib/routines';
+import { fetchSkills } from '@/lib/skills';
 import { hapticSelect } from '@/lib/haptics';
+import { useFocusedPoll } from '@/lib/use-focused-poll';
+
+/** How often the Bot screen re-reads the overview while it is focused. */
+const OVERVIEW_POLL_MS = 10_000;
+/** The slower poll after a failed read (the screen backs off, it does not hammer). */
+const OVERVIEW_POLL_BACKOFF_MS = 30_000;
 
 // Exact order from design.md Section 3:
 // black, brown, red, orange, amber, green, teal, blue, purple, pink, gray
@@ -86,6 +96,22 @@ export default function AgentDetailScreen() {
   const [instructionsModalOpen, setInstructionsModalOpen] = useState(false);
   const [instructionText, setInstructionText] = useState('');
   const [savingInstructions, setSavingInstructions] = useState(false);
+  /** The Bot's live block — one bounded read (Phase 6A, step 3). */
+  const [overview, setOverview] = useState<BotOverview | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  /** The poll interval — it backs off when a read fails. */
+  const [overviewPollMs, setOverviewPollMs] = useState(OVERVIEW_POLL_MS);
+  /** The skills assigned to this Bot — real rows, never placeholders. */
+  const [skills, setSkills] = useState<Skill[]>([]);
+  /** Prevents a request of an unmounted screen from changing the state. */
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleBack = useCallback(() => {
     if (router.canGoBack()) {
@@ -141,12 +167,51 @@ export default function AgentDetailScreen() {
     }
   }, [id]);
 
+  /**
+   * The Bot's live block — one bounded read.
+   *
+   * The read is polled while the screen is focused (10 s) and backs off to
+   * 30 s after a failure. The screen never shows a made-up row: a failed
+   * read says so, and the rest of the screen keeps working.
+   */
+  const loadOverview = useCallback(async () => {
+    if (id === 'new') return;
+    try {
+      const data = await fetchBotOverview(id);
+      if (!mountedRef.current) return;
+      setOverview(data);
+      setOverviewError(null);
+      setOverviewPollMs(OVERVIEW_POLL_MS);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setOverviewError(err instanceof Error ? err.message : String(err));
+      setOverviewPollMs(OVERVIEW_POLL_BACKOFF_MS);
+    }
+  }, [id]);
+
+  /** The skills assigned to this Bot — the server knows the assignment. */
+  const loadSkills = useCallback(async () => {
+    if (id === 'new') return;
+    try {
+      const all = await fetchSkills();
+      setSkills(all.filter((skill) => skill.assignedAgentIds.includes(id)));
+    } catch {
+      setSkills([]);
+    }
+  }, [id]);
+
   useFocusEffect(
     useCallback(() => {
       void load();
       void loadRoutines();
-    }, [load, loadRoutines]),
+      void loadOverview();
+      void loadSkills();
+    }, [load, loadRoutines, loadOverview, loadSkills]),
   );
+
+  // The live block keeps itself fresh while the screen is focused; the loop
+  // stops as soon as another screen covers it.
+  useFocusedPoll(loadOverview, overviewPollMs, true, false);
 
   const handleUpdateAvatar = async (shape: CreatureShape, color: string) => {
     if (!agent) return;
@@ -308,6 +373,30 @@ export default function AgentDetailScreen() {
           <Text style={styles.agentRoleText}>{agent.role || 'Personal assistant'}</Text>
         </View>
 
+        {/* The Bot's live block — one bounded read (Phase 6A, step 3). */}
+        {overview ? (
+          <BotOverviewSections
+            overview={overview}
+            onOpenTask={(taskId) => {
+              router.push({ pathname: '/work-tasks/[id]', params: { id: taskId } } as never);
+            }}
+            onOpenTaskList={() => {
+              router.push({ pathname: '/agents/[id]/tasks', params: { id } } as never);
+            }}
+            onOpenApprovals={() => {
+              router.push({ pathname: '/approvals', params: { agent_id: id } } as never);
+            }}
+            onOpenFiles={() => {
+              router.push({ pathname: '/workspace/files', params: { agent_id: id } } as never);
+            }}
+            onOpenRun={(runId) => {
+              router.push({ pathname: '/run', params: { id: runId } });
+            }}
+          />
+        ) : overviewError ? (
+          <InlineError message={overviewError} align="center" style={styles.errorCard} />
+        ) : null}
+
         {/* 6.7 Character Customizer */}
         <View>
           <SectionLabel text="Character" />
@@ -398,6 +487,45 @@ export default function AgentDetailScreen() {
               </View>
               <SymbolIcon icon={ChevronRight} size={17} color={colors.textSecondary} strokeWidth={2} />
             </Pressable>
+          </GroupedCard>
+        </View>
+
+        {/* 6.9 Skills Section — the skills assigned to this Bot, never placeholders */}
+        <View>
+          <SectionLabel text="Skills" />
+          <GroupedCard>
+            {skills.length === 0 ? (
+              <View style={styles.navRow}>
+                <Text style={styles.routineEmpty}>No skills assigned</Text>
+              </View>
+            ) : (
+              skills.map((skill, index) => (
+                <React.Fragment key={skill.id}>
+                  {index > 0 && <HairlineDivider inset={60} />}
+                  <Pressable
+                    onPress={() =>
+                      router.push({ pathname: '/skills/[id]', params: { id: skill.id } } as never)
+                    }
+                    accessibilityRole="button"
+                    accessibilityLabel={skill.name}
+                    style={({ pressed }) => [styles.navRow, { opacity: pressed ? 0.6 : 1 }]}
+                  >
+                    <View style={styles.navRowLeft}>
+                      <SymbolIcon icon={Zap} size={22} color={colors.textPrimary} strokeWidth={1.75} />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={styles.rowTitle}>{skill.name}</Text>
+                        {skill.description ? (
+                          <Text numberOfLines={1} style={styles.routineMeta}>
+                            {skill.description}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                    <SymbolIcon icon={ChevronRight} size={17} color={colors.textSecondary} strokeWidth={2} />
+                  </Pressable>
+                </React.Fragment>
+              ))
+            )}
           </GroupedCard>
         </View>
 
