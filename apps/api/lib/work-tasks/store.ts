@@ -162,6 +162,30 @@ export async function createWorkTask(
   return { task: result.task, created: result.created };
 }
 
+/**
+ * Replaces a task's brief (Phase 5A, step 3).
+ *
+ * The brief is the durable contract between the lead and the child. When the
+ * earlier stages produce files, the next stage's brief gains the **workspace
+ * manifest** — the paths and metadata of those files, never their content.
+ *
+ * The write is the server's alone (the clients may only read a task), and it
+ * is best-effort: a failure here must never fail a run that is already
+ * doing its work.
+ */
+export async function updateWorkTaskBrief(
+  taskId: string,
+  brief: unknown,
+): Promise<void> {
+  const { error } = await supabaseAdmin()
+    .from("work_tasks")
+    .update({ brief: brief as Record<string, unknown> })
+    .eq("id", taskId);
+  if (error) {
+    console.warn("[work-tasks] could not update the brief:", error.message);
+  }
+}
+
 /** The Supabase-backed storage of the work-task service. */
 export const supabaseWorkTaskStore: WorkTaskStore = {
   async get(taskId, userId) {

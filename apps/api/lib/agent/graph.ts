@@ -9,7 +9,7 @@ import {
 import { generateText, isStepCount, Output, tool, type Tool } from "ai";
 import { z, type ZodType } from "zod";
 
-import type { ProposedAction } from "@agent/shared";
+import type { ProposedAction, WorkspaceManifestEntry } from "@agent/shared";
 
 import {
   appendPerfRunEvent,
@@ -95,6 +95,7 @@ import { filterPrivateTools, privateModelChain } from "@/lib/groups/privacy";
 import type { GroupHandoff, GroupToolContext } from "@/lib/groups/types";
 import { workspaceEnabled } from "@/lib/workspace/config";
 import { WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
+import { manifestForRun } from "@/lib/workspace/service";
 import { measurePerf, withPerfScope } from "@/lib/perf";
 
 /**
@@ -1328,18 +1329,27 @@ export function makeToolNodes(deps: ToolNodesDeps): {
  * `not_executed` (Phase 4, Q3) — the durable place the user finds what was
  * proposed and deliberately not run. The key is the same one the
  * supervisor's unattended round uses, so one read path shows both.
+ *
+ * The **workspace manifest** (Phase 5A) is the list of files the run wrote —
+ * paths and metadata only, never the bytes. It is what the next stage (or the
+ * next member) receives instead of the content.
  */
 export function agentResultPayload(state: {
   answer: string;
   handoff?: GroupHandoff;
   notExecuted?: readonly ProposedAction[];
+  workspaceManifest?: readonly WorkspaceManifestEntry[];
 }): Record<string, unknown> {
   const notExecuted = state.notExecuted ?? [];
+  const manifest = state.workspaceManifest ?? [];
   return {
     answer: state.answer,
     ...(state.handoff ? { handoff: state.handoff } : {}),
     ...(notExecuted.length > 0
       ? { not_executed: notExecuted.map((entry) => ({ ...entry })) }
+      : {}),
+    ...(manifest.length > 0
+      ? { workspace_manifest: manifest.map((entry) => ({ ...entry })) }
       : {}),
   };
 }
@@ -1351,6 +1361,12 @@ async function finalizeRun(
   tokens: number,
 ): Promise<{ status: string; result?: string; handoff?: GroupHandoff }> {
   if (finalState.done && finalState.result) {
+    // The **workspace manifest** (Phase 5A): the files this run wrote —
+    // paths and metadata only. It is what the next stage (or the next group
+    // member) receives instead of the content. Best-effort: a run that
+    // already has its answer must not fail because the manifest could not be
+    // read.
+    const workspaceManifest = await manifestForRun(runId).catch(() => []);
     // The answer is stored on the run row first. The visible transcript row
     // is written by the caller's retryable `persist-run-transcript` step, so
     // a transient database failure never loses the answer and never re-runs
@@ -1365,6 +1381,7 @@ async function finalizeRun(
         answer: finalState.result,
         ...(finalState.groupHandoff ? { handoff: finalState.groupHandoff } : {}),
         ...(finalState.notExecuted ? { notExecuted: finalState.notExecuted } : {}),
+        ...(workspaceManifest.length > 0 ? { workspaceManifest } : {}),
       }),
       model: finalState.finalModel,
       // `tokens` is this invoke's usage. A run that parked on an approval was

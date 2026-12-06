@@ -174,6 +174,22 @@ export function fileNameOf(relative: string): string {
   return segments[segments.length - 1] ?? relative;
 }
 
+/**
+ * The relative path of an object path, without knowing the root.
+ *
+ * The object path is `{user_id}/{root_id}/.temp/<relative>` (or
+ * `artifacts/`), and both ids are a single segment — so the relative path
+ * starts at the fourth segment. Returns null for anything that does not
+ * look like a workspace object.
+ */
+export function relativeFromObjectPath(path: string): string | null {
+  const segments = path.split("/");
+  if (segments.length < 4) return null;
+  const area = segments[2];
+  if (area !== ".temp" && area !== "artifacts") return null;
+  return segments.slice(3).join("/");
+}
+
 /** The lower-cased extension of a relative path (including the dot). */
 export function extensionOf(relative: string): string {
   const name = fileNameOf(relative);

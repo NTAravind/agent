@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { isStepCount, tool, type ToolSet } from "ai";
 
+import type { WorkspaceManifestEntry } from "@agent/shared";
+
 import { insertMessage } from "@/lib/chat/persist";
 import {
   PRIVATE_HANDOFF_BLOCKED,
@@ -18,6 +20,7 @@ import {
   DEFAULT_MODEL_ID,
 } from "@/lib/models/registry";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { handoffManifest } from "@/lib/workspace/manifest";
 
 export { modelAllowsPrivate };
 
@@ -239,6 +242,12 @@ export async function executeGroupTool(
       privateOk,
     );
 
+    // The **workspace manifest** (Phase 5A, step 3): the files this member
+    // wrote, as paths and metadata. The next member reads them itself with
+    // `ws_read` — the bytes never travel with the handoff. A private file
+    // is only listed when the target may read private files.
+    const manifest = await handoffManifest(context.runId, privateOk).catch(() => []);
+
     return {
       handoff: {
         from: context.actingAgentId,
@@ -246,6 +255,7 @@ export async function executeGroupTool(
         toName: target.name,
         task: safe.task,
         ...(safe.context ? { context: safe.context } : {}),
+        ...(manifest.length > 0 ? { manifest } : {}),
       },
     };
   }

@@ -1,6 +1,11 @@
-import type { TaskBrief, WorkTaskStatus } from "@agent/shared";
+import type {
+  TaskBrief,
+  WorkspaceManifestEntry,
+  WorkTaskStatus,
+} from "@agent/shared";
 
 import { stageWaves, type DelegationChild, type DelegationPlan } from "@/lib/agent/delegation";
+import { renderManifestSection } from "@/lib/workspace/manifest";
 import {
   DELEGATION_CAPS,
   checkDepth,
@@ -58,6 +63,12 @@ export type ChildOutcome = {
   answer: string;
   /** How many revisions the child consumed. */
   revisions: number;
+  /**
+   * The **workspace manifest** the child produced (Phase 5A) — the files it
+   * wrote, as paths and metadata. It is what the next stage receives; the
+   * bytes never travel with it.
+   */
+  manifest: WorkspaceManifestEntry[];
   /** Why it failed (when it did). */
   error?: string;
 };
@@ -71,6 +82,8 @@ export type ChildRunHandle = {
   status: string;
   /** The answer of a finished run. */
   answer?: string;
+  /** The workspace manifest of a finished run (Phase 5A). */
+  manifest?: WorkspaceManifestEntry[];
 };
 
 /** The collaborators of the delegation runtime. */
@@ -91,6 +104,11 @@ export type DelegationRuntimeDeps = {
     child: RuntimeChild;
     taskId: string;
     attempt: number;
+    /**
+     * The **workspace manifest** the earlier stages produced (Phase 5A) —
+     * what the child's brief carries. Paths and metadata only.
+     */
+    manifest: WorkspaceManifestEntry[];
   }) => Promise<ChildRunHandle>;
   /** Runs one attempt of a child. */
   runChild: (input: {
@@ -99,7 +117,9 @@ export type DelegationRuntimeDeps = {
     runId: string;
     attempt: number;
     resume: boolean;
-  }) => Promise<{ status: string; result?: string }>;
+    /** The manifest the earlier stages produced (Phase 5A). */
+    manifest: WorkspaceManifestEntry[];
+  }) => Promise<{ status: string; result?: string; manifest?: WorkspaceManifestEntry[] }>;
   /**
    * Moves a child task's status — always through the Phase 2 writer.
    *
@@ -196,6 +216,13 @@ export async function runDelegation(
 
   const outcomes: ChildOutcome[] = [];
   const skippedStages: number[] = [];
+  /**
+   * The **workspace manifest** the earlier stages produced (Phase 5A).
+   *
+   * It travels with the brief of the next stage: paths and metadata only —
+   * the child reads the files itself through `ws_read`.
+   */
+  let carriedManifest: WorkspaceManifestEntry[] = [];
 
   // 3. Stage by stage.
   for (const [stage, stageDef] of plan.stages.entries()) {
@@ -227,6 +254,7 @@ export async function runDelegation(
           status: "skipped",
           answer: "",
           revisions: 0,
+          manifest: [],
           error: "a prerequisite stage did not succeed",
         });
       }
@@ -243,7 +271,9 @@ export async function runDelegation(
     // 4. The waves of the stage — at most `maxParallel` children at a time.
     for (const wave of stageWaves(children, maxParallel)) {
       const settled = await Promise.allSettled(
-        wave.map((child) => runChildWithRevisions(child, taskIds, deps, maxRevisions)),
+        wave.map((child) =>
+          runChildWithRevisions(child, taskIds, deps, maxRevisions, carriedManifest),
+        ),
       );
       settled.forEach((entry, position) => {
         const child = wave[position];
@@ -264,10 +294,20 @@ export async function runDelegation(
           status: "failed",
           answer: "",
           revisions: 0,
+          manifest: [],
           error: entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
         });
       });
     }
+
+    // The manifest of this stage joins the carried manifest: the next stage
+    // receives the paths of everything the earlier stages wrote.
+    carriedManifest = [
+      ...carriedManifest,
+      ...outcomes
+        .filter((outcome) => outcome.stage === stage && outcome.status === "succeeded")
+        .flatMap((outcome) => outcome.manifest),
+    ];
   }
 
   const succeeded = outcomes.filter((outcome) => outcome.status === "succeeded").length;
@@ -297,13 +337,21 @@ async function runChildWithRevisions(
   taskIds: Map<number, string>,
   deps: DelegationRuntimeDeps,
   maxRevisions: number,
+  /** The manifest the earlier stages produced (Phase 5A). */
+  carriedManifest: WorkspaceManifestEntry[],
 ): Promise<ChildOutcome> {
   const taskId = taskIds.get(child.index) ?? "";
   let attempt = 0;
   let revisions = 0;
-  let handle = await deps.ensureChildRun({ child, taskId, attempt });
+  let handle = await deps.ensureChildRun({
+    child,
+    taskId,
+    attempt,
+    manifest: carriedManifest,
+  });
   let status = handle.status;
   let answer = handle.answer ?? "";
+  let manifest = handle.manifest ?? [];
 
   const runAttempt = async (resume: boolean) => {
     const result = await deps.runChild({
@@ -312,9 +360,11 @@ async function runChildWithRevisions(
       runId: handle.runId,
       attempt,
       resume,
+      manifest: carriedManifest,
     });
     status = result.status;
     answer = result.result ?? "";
+    manifest = result.manifest ?? [];
   };
 
   // A child whose run already finished (a retry) is never run again.
@@ -335,9 +385,15 @@ async function runChildWithRevisions(
 
     revisions += 1;
     attempt += 1;
-    handle = await deps.ensureChildRun({ child, taskId, attempt });
+    handle = await deps.ensureChildRun({
+      child,
+      taskId,
+      attempt,
+      manifest: carriedManifest,
+    });
     status = handle.status;
     answer = handle.answer ?? "";
+    manifest = handle.manifest ?? [];
     if (!TERMINAL_RUN_STATUSES.includes(status)) {
       await runAttempt(status === "paused");
     }
@@ -363,6 +419,7 @@ async function runChildWithRevisions(
     status: outcomeStatus(status),
     answer,
     revisions,
+    manifest,
     ...(status === "failed" ? { error: "the specialist run failed" } : {}),
   };
 }
@@ -408,8 +465,15 @@ export function childTaskRow(
  * The goal a child run is started with — the brief, rendered.
  *
  * The child never sees the parent's transcript: only its own brief.
+ *
+ * The **workspace manifest** (Phase 5A) is rendered as a list of paths and
+ * metadata — the bytes are never in the prompt. The child reads a file
+ * itself, through `ws_read`.
  */
-export function renderBriefPrompt(brief: TaskBrief): string {
+export function renderBriefPrompt(
+  brief: TaskBrief,
+  manifest: readonly WorkspaceManifestEntry[] = [],
+): string {
   const lines = [
     `Objective: ${brief.objective}`,
     brief.context.length > 0 ? "" : null,
@@ -418,6 +482,7 @@ export function renderBriefPrompt(brief: TaskBrief): string {
     brief.items.length > 0 ? "" : null,
     brief.items.length > 0 ? "Items you cover:" : null,
     ...brief.items.map((item) => `- ${item}`),
+    ...renderManifestSection(manifest),
     brief.skills.length > 0 ? "" : null,
     brief.skills.length > 0 ? `Skills you may load: ${brief.skills.join(", ")}` : null,
     Object.keys(brief.completion_criteria).length > 0 ? "" : null,

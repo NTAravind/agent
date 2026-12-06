@@ -10,6 +10,7 @@ import {
 import {
   extensionOf,
   normalizeRelativePath,
+  relativeFromObjectPath,
   relativeInWorkspace,
   workspaceArtifactsPath,
   workspacePrefix,
@@ -699,6 +700,45 @@ export async function listWorkspaceFiles(
     });
 }
 
+/** One manifest entry, with the privacy flag of the file behind it. */
+export type WorkspaceManifestRow = {
+  path: string;
+  mime: string;
+  size: number;
+  description: string;
+  author: string;
+  content_hash: string;
+  /** Whether the file is private (only a private-capable run may read it). */
+  private: boolean;
+};
+
+/**
+ * The manifest of the files one run wrote — paths and metadata only.
+ *
+ * The privacy flag travels with the entry so a caller that hands the
+ * manifest to another model can drop what the target may not read. It is
+ * **not** part of the manifest that is stored in a run result: the stored
+ * manifest is plain metadata.
+ */
+export async function manifestForRunDetailed(
+  runId: string,
+  deps: WorkspaceDeps = {},
+): Promise<WorkspaceManifestRow[]> {
+  const store = deps.store ?? supabaseWorkspaceStore;
+  const rows = await store.listByRun(runId, WORKSPACE_LIST_LIMIT);
+  return rows
+    .filter((row) => row.status === "temp" || row.status === "pending_review")
+    .map((row) => ({
+      path: relativeFromObjectPath(row.path) ?? lastSegment(row.path),
+      mime: row.mime,
+      size: row.size,
+      description: row.description ?? "",
+      author: row.created_by_agent ?? "",
+      content_hash: row.content_hash,
+      private: row.private,
+    }));
+}
+
 /** The manifest of the files one run wrote — paths and metadata only. */
 export async function manifestForRun(
   runId: string,
@@ -713,18 +753,8 @@ export async function manifestForRun(
     content_hash: string;
   }>
 > {
-  const store = deps.store ?? supabaseWorkspaceStore;
-  const rows = await store.listByRun(runId, WORKSPACE_LIST_LIMIT);
-  return rows
-    .filter((row) => row.status === "temp" || row.status === "pending_review")
-    .map((row) => ({
-      path: lastSegment(row.path),
-      mime: row.mime,
-      size: row.size,
-      description: row.description ?? "",
-      author: row.created_by_agent ?? "",
-      content_hash: row.content_hash,
-    }));
+  const entries = await manifestForRunDetailed(runId, deps);
+  return entries.map(({ private: _private, ...entry }) => entry);
 }
 
 /** The files of a workspace that are waiting for a review decision. */

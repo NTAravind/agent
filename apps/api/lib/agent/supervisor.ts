@@ -80,7 +80,7 @@ import { providersWithKeys } from "@/lib/models";
 import { measurePerf, withPerfScope } from "@/lib/perf";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { listMemories } from "@/lib/knowledge/search";
-import { createWorkTask, getWorkTask } from "@/lib/work-tasks/store";
+import { createWorkTask, getWorkTask, updateWorkTaskBrief } from "@/lib/work-tasks/store";
 import {
   reconcileWorkTask,
   transitionWorkTask,
@@ -89,7 +89,17 @@ import {
   IllegalTransitionError,
   RevisionLimitError,
 } from "@/lib/work-tasks/types";
-import { LIVE_WORK_TASK_STATUSES, type ProposedAction } from "@agent/shared";
+import {
+  LIVE_WORK_TASK_STATUSES,
+  type ProposedAction,
+  type WorkspaceManifestEntry,
+} from "@agent/shared";
+import { manifestFromRunResult, checkWorkspaceManifest } from "@/lib/workspace/manifest";
+import {
+  manifestForRun,
+  resolveWorkspaceContext,
+  type WorkspaceContext,
+} from "@/lib/workspace/service";
 
 /**
  * Supervisor graph (Phase 3A): delegate → fan_out → verify → merge.
@@ -361,6 +371,51 @@ type SupervisorDeps = {
 function answerOf(result: unknown): string {
   const answer = (result as { answer?: unknown } | null)?.answer;
   return typeof answer === "string" ? answer : "";
+}
+
+/**
+ * The **workspace manifest** of a finished run (Phase 5A, step 3).
+ *
+ * The manifest is read from the run row's result — the server wrote it, and
+ * it carries paths and metadata only.
+ */
+function manifestOf(result: unknown): WorkspaceManifestEntry[] {
+  return manifestFromRunResult(result);
+}
+
+/**
+ * The manifest of a stored run result, **checked against the workspace**.
+ *
+ * A stored manifest is a claim, not a fact: an entry for a file the author
+ * did not write, for a file outside the run's root, or for a file that
+ * changed since the manifest was written is rejected. The workspace is the
+ * source of truth, so only the entries that hold up travel.
+ */
+async function checkedManifest(
+  result: unknown,
+  context: WorkspaceContext | null,
+): Promise<WorkspaceManifestEntry[]> {
+  const entries = manifestOf(result);
+  if (entries.length === 0) return [];
+  if (!context) return [];
+  const check = await checkWorkspaceManifest(context, entries).catch(() => ({
+    accepted: [] as WorkspaceManifestEntry[],
+    rejected: [],
+  }));
+  return check.accepted;
+}
+
+/** The manifest a run wrote — read from the workspace itself. */
+async function runManifest(runId: string): Promise<WorkspaceManifestEntry[]> {
+  const entries = await manifestForRun(runId).catch(() => []);
+  return entries.map((entry) => ({
+    path: entry.path,
+    mime: entry.mime,
+    size: entry.size,
+    description: entry.description,
+    author: entry.author,
+    content_hash: entry.content_hash,
+  }));
 }
 
 /** The runs of a child task, oldest first (the attempt order). */
@@ -896,6 +951,10 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     const rootTaskId = state.rootTaskId ?? "";
     const threadId = deps.threadId;
 
+    // The lead's own workspace: the root every child writes into. It is
+    // resolved once, and it is what makes a stored manifest checkable.
+    const workspaceContext = await resolveWorkspaceContext(runId).catch(() => null);
+
     const runtimeDeps: DelegationRuntimeDeps = {
       // The lead is depth 0; its children are depth 1 (the cap is 2).
       depth: 0,
@@ -926,7 +985,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         });
         return { taskId: task.id, created };
       },
-      ensureChildRun: async ({ child, taskId, attempt }) => {
+      ensureChildRun: async ({ child, taskId, attempt, manifest }) => {
         const existing = (await childRuns(taskId))[attempt];
         if (existing) {
           return {
@@ -934,12 +993,13 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
             created: false,
             status: existing.status,
             answer: answerOf(existing.result),
+            manifest: await checkedManifest(existing.result, workspaceContext),
           };
         }
         try {
           const created = await createRun({
             userId,
-            goal: renderBriefPrompt(child.brief),
+            goal: renderBriefPrompt(child.brief, manifest),
             agentId: child.agentId,
             parentRunId: runId,
             threadId,
@@ -952,6 +1012,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
             created: true,
             status: created.status,
             answer: "",
+            manifest: [],
           };
         } catch (error) {
           // A concurrent attempt won the race — reuse its run.
@@ -963,24 +1024,41 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
                 created: false,
                 status: winner.status,
                 answer: answerOf(winner.result),
+                manifest: await checkedManifest(winner.result, workspaceContext),
               };
             }
           }
           throw error;
         }
       },
-      runChild: async ({ child, runId: childRunId, resume }) => {
+      runChild: async ({ child, taskId, runId: childRunId, resume, manifest }) => {
+        // The brief is the durable record of the contract — the manifest of
+        // the earlier stages belongs in it (Phase 5A, step 3).
+        if (manifest.length > 0) {
+          await updateWorkTaskBrief(taskId, {
+            ...child.brief,
+            workspace_manifest: manifest.map((entry) => ({
+              ...entry,
+              purpose: entry.description,
+              kind: "input",
+            })),
+          }).catch(() => {});
+        }
         const outcome = await runAgent({
           runId: childRunId,
           userId,
-          goal: renderBriefPrompt(child.brief),
+          goal: renderBriefPrompt(child.brief, manifest),
           preferredModel: modelFor(child.agentId),
           approvalMode: "deny",
           // The ceiling the parent granted — enforced by the child's gate.
           ceiling: briefCeiling(child.brief.allowed_tools),
           resume,
         });
-        return { status: outcome.status, result: outcome.result ?? "" };
+        return {
+          status: outcome.status,
+          result: outcome.result ?? "",
+          manifest: await runManifest(childRunId),
+        };
       },
       moveTask: async ({ taskId, to, expectedFrom }) => {
         try {

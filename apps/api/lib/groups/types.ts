@@ -1,4 +1,9 @@
-import type { AgentSummary, GroupMemberRole, GroupMode } from "@agent/shared";
+import type {
+  AgentSummary,
+  GroupMemberRole,
+  GroupMode,
+  WorkspaceManifestEntry,
+} from "@agent/shared";
 
 /** A group member as the runtime sees it (never taken from model arguments). */
 export type GroupRuntimeMember = {
@@ -63,4 +68,10 @@ export type GroupHandoff = {
   toName: string;
   task: string;
   context?: string;
+  /**
+   * The **workspace manifest** the handing-off member produced (Phase 5A) —
+   * the files it wrote, as paths and metadata. The next member reads them
+   * itself with `ws_read`; the content never travels with the handoff.
+   */
+  manifest?: WorkspaceManifestEntry[];
 };

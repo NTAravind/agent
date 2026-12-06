@@ -1,5 +1,7 @@
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 
+import type { WorkspaceManifestEntry } from "@agent/shared";
+
 import { insertMessage } from "@/lib/chat/persist";
 import { getGroupRuntime } from "@/lib/groups/store";
 import { buildHandoffBrief, privateModelChain } from "@/lib/groups/privacy";
@@ -36,6 +38,7 @@ import {
 } from "@/lib/agent/graph";
 import { measurePerf, withPerfScope } from "@/lib/perf";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { renderManifestSection } from "@/lib/workspace/manifest";
 
 /**
  * Dynamic agent groups (Phase 11).
@@ -236,7 +239,13 @@ function answerOf(result: unknown): string {
   return typeof answer === "string" ? answer : "";
 }
 
-function handoffOf(result: unknown): GroupHandoff | undefined {
+/**
+ * The handoff a finished member run produced.
+ *
+ * Exported for the unit tests: the manifest (Phase 5A) is part of the
+ * handoff, and a malformed entry must not survive the round trip.
+ */
+export function handoffOf(result: unknown): GroupHandoff | undefined {
   if (!result || typeof result !== "object") return undefined;
   const handoff = (result as { handoff?: unknown }).handoff;
   if (!handoff || typeof handoff !== "object") return undefined;
@@ -255,7 +264,25 @@ function handoffOf(result: unknown): GroupHandoff | undefined {
     toName: candidate.toName,
     task: candidate.task,
     ...(typeof candidate.context === "string" ? { context: candidate.context } : {}),
+    ...(Array.isArray(candidate.manifest)
+      ? { manifest: candidate.manifest.filter(isManifestEntry) }
+      : {}),
   };
+}
+
+/** True when a value is a well-formed manifest entry. */
+function isManifestEntry(value: unknown): value is WorkspaceManifestEntry {
+  if (!value || typeof value !== "object") return false;
+  const entry = value as Partial<WorkspaceManifestEntry>;
+  return (
+    typeof entry.path === "string" &&
+    entry.path.length > 0 &&
+    typeof entry.mime === "string" &&
+    typeof entry.size === "number" &&
+    typeof entry.description === "string" &&
+    typeof entry.author === "string" &&
+    typeof entry.content_hash === "string"
+  );
 }
 
 async function memberModel(member: GroupRuntimeMember): Promise<string> {
@@ -510,6 +537,12 @@ function buildGroupGraph(deps: GroupDeps) {
       // privacy policy, so it is safe to include here.
       safe.context ? `Context from the previous member:\n${safe.context}` : "",
       safe.summary ? `Rolling group summary:\n${safe.summary}` : "",
+      // The **workspace manifest** (Phase 5A): the files the previous member
+      // wrote — paths and metadata only. This member reads them itself with
+      // `ws_read`.
+      ...(state.pendingHandoff?.manifest?.length
+        ? renderManifestSection(state.pendingHandoff.manifest)
+        : []),
     ]
       .filter(Boolean)
       .join("\n\n");
