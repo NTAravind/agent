@@ -57,6 +57,10 @@ import {
 } from '@/lib/agents';
 import { deviceTimeZone, ResilientChatTransport } from '@/lib/chat-transport';
 import {
+  dedupeTaskCompleteParts,
+  mapStoredMessages,
+} from '@/lib/chat-mapper';
+import {
   fetchEnabledModels,
   fetchThread,
   fetchThreads,
@@ -70,6 +74,15 @@ import { useFocusedPoll } from '@/lib/use-focused-poll';
 const FINISHED = new Set(['succeeded', 'failed', 'cancelled']);
 /** Run statuses still executing (drive the live timeline polling). */
 const LIVE = new Set(['queued', 'running', 'awaiting_approval']);
+
+/**
+ * A chat message, with the run that produced it.
+ *
+ * The API returns `run_id` on every stored message and the mapper keeps it
+ * (Phase 6A, step 2 — the D7 drift), so "View task" links to the run the
+ * message actually belongs to instead of "the most recent active run".
+ */
+type ChatMessage = UIMessage & { run_id?: string | null };
 
 /** A chat id is generated on the client so the server can create the thread
  *  with it — no round trip is needed to learn the thread id. */
@@ -196,7 +209,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
    * History stashed while the `useChat` id swaps (agent thread resumption);
    * applied by the effect below once the new Chat instance exists.
    */
-  const pendingMessagesRef = useRef<UIMessage[] | null>(null);
+  const pendingMessagesRef = useRef<ChatMessage[] | null>(null);
   /**
    * Idempotency key of the Task Mode submission that is in flight (or that
    * failed). A retry of the same text reuses it, so the server returns the
@@ -204,7 +217,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
    */
   const taskSubmissionRef = useRef<{ text: string; key: string } | null>(null);
   const reportedRunFailuresRef = useRef<Set<string>>(new Set());
-  const scrollRef = useRef<FlatList<UIMessage>>(null);
+  const scrollRef = useRef<FlatList<ChatMessage>>(null);
   const atBottomRef = useRef(true);
 
   useEffect(() => {
@@ -240,7 +253,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
     status,
     stop,
     addToolApprovalResponse,
-  } = useChat<UIMessage>({
+  } = useChat<ChatMessage>({
     transport,
     id: threadId,
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
@@ -276,8 +289,8 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
           // tool calls link to it via "View task". When the chat is pinned to
           // an agent, only that agent's runs qualify (agent polling refines
           // this further).
-          // TODO(backend): messages are not linked to their run yet — once the
-          // API exposes `run_id` on messages, use that instead of this fallback.
+          // The fallback is only for messages the server could not link to a
+          // run — a stored message carries its own `run_id` (Phase 6A, step 2).
           setActiveRunId(
             runs.find(
               (run) =>
@@ -324,11 +337,9 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
         }
 
         if (touchedRef.current) return { kind: 'ignored' };
-        const history = thread.messages.map((message) => ({
-          id: message.id,
-          role: message.role,
-          parts: message.parts as UIMessage['parts'],
-        })) as UIMessage[];
+        // The mapper keeps the `run_id` of every stored message, so the
+        // transcript can link a message to the run that produced it.
+        const history = mapStoredMessages(thread.messages) as unknown as ChatMessage[];
 
         if (id === threadIdRef.current) {
           setMessages(history);
@@ -609,6 +620,29 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
     const selected = agents.find((agent) => agent.id === agentId);
     return selected ? { name: selected.name, avatar: selected.avatar } : null;
   }, [agents, agentId, threadAgent]);
+
+  /**
+   * The transcript, with **one** completion card per task.
+   *
+   * The server posts a card per finished run, so a task that was revised
+   * posts one card per attempt. The transcript shows the latest attempt only
+   * — that is the task's current outcome — and the earlier attempts live in
+   * the task detail (Phase 6A, step 2).
+   */
+  const visibleMessages = useMemo(
+    () => dedupeTaskCompleteParts(messages),
+    [messages],
+  );
+
+  /** The name of the Bot that owns a task (the completion card names it). */
+  const botNameFor = useCallback(
+    (agentId: string | null): string | null => {
+      if (!agentId) return activeAgent?.name ?? null;
+      const found = agents.find((agent) => agent.id === agentId);
+      return found?.name ?? activeAgent?.name ?? null;
+    },
+    [agents, activeAgent],
+  );
 
   // Agent context: opened from the Agents list (agentId param) or a thread
   // that belongs to an agent (threadAgent). The pickers move out of the
@@ -1075,17 +1109,20 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
         <FlatList
           ref={scrollRef}
           style={{ flex: 1 }}
-          data={messages}
+          data={visibleMessages}
           keyExtractor={(message) => message.id}
           renderItem={({ item: message, index }) => {
             const parts = message.parts as { type: string; [key: string]: unknown }[];
             // Assistant messages containing tool calls belong to a background
-            // run — offer "View task" for the most recent active run.
-            // TODO(backend): use the message's own run id once the API links
-            // messages to runs.
+            // run — offer "View task" for the run that produced the message.
+            // A stored message carries its own run id (Phase 6A, step 2); the
+            // active run is only the fallback for a message the server could
+            // not link.
             const hasToolParts = parts.some((part) => part.type.startsWith('tool-'));
             const runId =
-              message.role === 'assistant' && hasToolParts ? activeRunId : null;
+              message.role === 'assistant' && hasToolParts
+                ? message.run_id ?? activeRunId
+                : null;
 
             return (
               <MessageBubble
@@ -1097,11 +1134,18 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
                 onViewTask={(id) => {
                   router.push({ pathname: '/run', params: { id } });
                 }}
+                onViewWorkTask={(workTaskId) => {
+                  router.push({ pathname: '/work-tasks/[id]', params: { id: workTaskId } } as never);
+                }}
+                onOpenChat={(conversationId) => {
+                  router.push({ pathname: '/chat', params: { threadId: conversationId } } as never);
+                }}
+                resolveBotName={botNameFor}
                 onEditRoutine={() => setRoutineSheetOpen(true)}
                 onToolApprovalResponse={({ id, approved }) => {
                   void addToolApprovalResponse({ id, approved });
                 }}
-                isStreaming={isStreaming && index === messages.length - 1}
+                isStreaming={isStreaming && index === visibleMessages.length - 1}
               />
             );
           }}

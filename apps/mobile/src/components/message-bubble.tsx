@@ -18,7 +18,9 @@ import { SymbolIcon } from '@/components/symbol-icon';
 import { AgentAvatar } from '@/components/agent-avatar';
 import { MarkdownText } from '@/components/markdown-text';
 import { RoutineProposalCard, type RoutineProposal } from '@/components/routine-proposal-card';
+import { TaskCompleteCard } from '@/components/task-complete-card';
 import { colors, radius, typography } from '@/theme';
+import type { TaskCompletePart } from '@/lib/chat-mapper';
 import { hapticSelect } from '@/lib/haptics';
 
 type Props = {
@@ -28,6 +30,12 @@ type Props = {
   agent?: AgentSummary | null;
   runId?: string | null;
   onViewTask?: (runId: string) => void;
+  /** Opens the work task of a completion card (the task, not the run). */
+  onViewWorkTask?: (workTaskId: string) => void;
+  /** Opens the conversation a completion card belongs to. */
+  onOpenChat?: (conversationId: string) => void;
+  /** The name of the Bot that owns a task (the card names it). */
+  resolveBotName?: (agentId: string | null) => string | null;
   onEditRoutine?: (routineId: string) => void;
   /** Records the user's decision for an inline tool approval request. */
   onToolApprovalResponse?: (response: { id: string; approved: boolean }) => void;
@@ -64,6 +72,9 @@ export function MessageBubble({
   agent,
   runId,
   onViewTask,
+  onViewWorkTask,
+  onOpenChat,
+  resolveBotName,
   onEditRoutine,
   onToolApprovalResponse,
   replyQuote,
@@ -263,6 +274,29 @@ export function MessageBubble({
                 key={index}
                 proposal={proposal}
                 {...(onEditRoutine ? { onEdit: onEditRoutine } : {})}
+              />
+            );
+          }
+
+          // The completion card of a finished task (Phase 6A, step 2).
+          if (part.type === 'task-complete') {
+            const card = part as Partial<TaskCompletePart> & { type: string };
+            const workTaskId =
+              typeof card.work_task_id === 'string' ? card.work_task_id : null;
+            const conversationId =
+              typeof card.conversation_id === 'string' ? card.conversation_id : null;
+            // A card without a task cannot be acted on — it is dropped rather
+            // than shown half-empty.
+            if (!workTaskId) return null;
+            return (
+              <TaskCompleteCard
+                key={index}
+                status={typeof card.status === 'string' ? card.status : 'completed'}
+                botName={resolveBotName?.(card.agent_id ?? null) ?? agent?.name ?? null}
+                onViewTask={onViewWorkTask ? () => onViewWorkTask(workTaskId) : undefined}
+                onOpenChat={
+                  onOpenChat && conversationId ? () => onOpenChat(conversationId) : undefined
+                }
               />
             );
           }
