@@ -24,6 +24,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
+  assignStarterSkills,
   seedStarterSkills,
   type StarterSkillBundle,
 } from "@/lib/skills/starter";
@@ -36,15 +37,27 @@ type Options = {
   userId: string | null;
   confirm: boolean;
   dryRun: boolean;
+  /** The Bots the starter skills are attached to. */
+  assignTo: string[];
 };
 
 function parseArgs(argv: string[]): Options {
-  const options: Options = { userId: null, confirm: false, dryRun: false };
+  const options: Options = {
+    userId: null,
+    confirm: false,
+    dryRun: false,
+    assignTo: [],
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--confirm") options.confirm = true;
     else if (arg === "--dry-run") options.dryRun = true;
-    else if (arg === "--user") {
+    else if (arg === "--assign-to") {
+      const value = argv[index + 1];
+      if (!value) throw new Error("--assign-to needs an agent id.");
+      options.assignTo.push(value);
+      index += 1;
+    } else if (arg === "--user") {
       const value = argv[index + 1];
       if (!value) throw new Error("--user needs a user id.");
       options.userId = value;
@@ -94,6 +107,9 @@ async function main() {
   console.log(`${bundles.length} starter skill(s) found in ${SKILLS_DIR}.`);
   console.log(`Vault: ${isVaultConfigured() ? "configured" : "NOT configured (index only)"}`);
   console.log(`Mode: ${options.dryRun ? "dry run" : "seed"}`);
+  if (options.assignTo.length > 0) {
+    console.log(`Attach to: ${options.assignTo.join(", ")}`);
+  }
   console.log("");
 
   if (options.dryRun) {
@@ -108,6 +124,9 @@ async function main() {
         `- ${result.slug}: would ${result.reason === "seeded" ? "commit and index" : `skip (${result.reason})`}`,
       );
     }
+    for (const agentId of options.assignTo) {
+      console.log(`- ${agentId}: would attach the starter skills`);
+    }
     console.log("");
     console.log("Dry run — nothing was written.");
     return;
@@ -119,6 +138,19 @@ async function main() {
       result.action === "seeded"
         ? `- ${result.slug}: ${result.vaultCommitted ? "committed to the vault" : "indexed (no vault configured)"}`
         : `- ${result.slug}: skipped — ${result.reason} (not overwritten)`,
+    );
+  }
+
+  // The attachment is **additive** and idempotent: the Bot keeps the skills
+  // it already had.
+  for (const agentId of options.assignTo) {
+    const assignment = await assignStarterSkills(
+      userId,
+      agentId,
+      results.map((result) => result.slug),
+    );
+    console.log(
+      `- ${agentId}: ${assignment.assigned.length} starter skill(s) attached (the Bot keeps the skills it already had)`,
     );
   }
 

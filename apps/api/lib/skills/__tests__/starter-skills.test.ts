@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { declarations } from "@/lib/agent/tools";
 import { narrowToolSet } from "@/lib/skills/load";
 import {
+  assignStarterSkills,
   seedStarterSkills,
   isMissingVaultFile,
   STARTER_SKILL_SLUGS,
@@ -331,5 +332,54 @@ describe("the seeding", () => {
     );
     assert.equal(isMissingVaultFile(new Error("GitHub API 401 for /repos/o/r")), false);
     assert.equal(isMissingVaultFile(new Error("network down")), false);
+  });
+});
+
+describe("attaching the starter skills to a Bot", () => {
+  it("attaches the skills additively", async () => {
+    const assigned: Array<{ agentId: string; skillIds: string[] }> = [];
+    const result = await assignStarterSkills(
+      "user-1",
+      "agent-1",
+      ["seo-analysis", "code-review"],
+      {
+        skillIds: async (_userId, slugs) => slugs.map((slug) => `id-${slug}`),
+        assign: async (_userId, agentId, skillIds) => {
+          assigned.push({ agentId, skillIds });
+        },
+      },
+    );
+
+    assert.deepEqual(result.assigned, ["seo-analysis", "code-review"]);
+    assert.equal(assigned.length, 1);
+    assert.equal(assigned[0].agentId, "agent-1");
+    // The Bot keeps the skills it already had — the assignment only adds.
+    assert.deepEqual(assigned[0].skillIds, ["id-seo-analysis", "id-code-review"]);
+  });
+
+  it("attaches each skill once", async () => {
+    const assigned: string[][] = [];
+    await assignStarterSkills("user-1", "agent-1", ["seo-analysis", "seo-analysis"], {
+      skillIds: async (_userId, slugs) => slugs.map((slug) => `id-${slug}`),
+      assign: async (_userId, _agentId, skillIds) => {
+        assigned.push(skillIds);
+      },
+    });
+
+    assert.deepEqual(assigned[0], ["id-seo-analysis"]);
+  });
+
+  it("does nothing when no skill is named", async () => {
+    let called = 0;
+    await assignStarterSkills("user-1", "agent-1", [], {
+      skillIds: async () => {
+        called += 1;
+        return [];
+      },
+      assign: async () => {
+        called += 1;
+      },
+    });
+    assert.equal(called, 0);
   });
 });

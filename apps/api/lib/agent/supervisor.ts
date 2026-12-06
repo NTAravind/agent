@@ -29,6 +29,11 @@ import { acceptProposals, supabaseProposalStore } from "@/lib/agent/proposals";
 import { ProposedBriefSchema, type ProposedBrief } from "@/lib/agent/brief";
 import { buildDelegationPlan, type DelegationPlan } from "@/lib/agent/delegation";
 import {
+  capabilityCardSection,
+  loadCapabilityCards,
+  type CapabilityCard,
+} from "@/lib/agent/capability";
+import {
   renderBriefPrompt,
   runDelegation,
   type ChildOutcome,
@@ -256,6 +261,34 @@ function parseExpectedOutputSchema(raw: string | null | undefined): unknown {
 }
 
 /**
+ * The delegate prompt (checklist 4.4).
+ *
+ * The lead sees a **capability card** per Bot of the pool — the name, the
+ * role, the skills it may load and a short tool summary. It never sees a
+ * `system_prompt`, a memory, or a Bot outside the pool.
+ *
+ * Pure, so the prompt can be snapshotted in a test.
+ */
+export function buildDelegatePrompt(input: {
+  goal: string;
+  cards: readonly CapabilityCard[];
+}): string {
+  return [
+    `Goal: ${input.goal}`,
+    ``,
+    capabilityCardSection(input.cards),
+    ``,
+    `Split the goal into ordered stages and delegate one brief per specialist per stage.`,
+    `- At most ${DELEGATION_CAPS.maxChildrenPerTask} children in total; at most ${DELEGATION_CAPS.maxParallelChildren} of them run at the same time.`,
+    `- A later stage waits for the earlier ones: say so with dependsOnStages.`,
+    `- Each brief must be self-contained — the specialist sees only its brief and its own role.`,
+    `- Give distinct angles so the results can be cross-checked.`,
+    `- Name only the tools a specialist really needs. A brief can only narrow the tools it may use.`,
+    `- Name a skill only when the specialist's card lists it; a brief that needs a skill or a tool the specialist does not have is refused.`,
+  ].join("\n");
+}
+
+/**
  * The proposals of the delegate model, as the planner's input.
  *
  * The model's schema is deliberately plain (strings, numbers, booleans) so
@@ -269,6 +302,7 @@ export function toProposals(
     stage?: number;
     context?: string[];
     allowedTools?: string[];
+    skills?: string[];
     completionCriteria?: Record<string, string | number | boolean>;
     expectedOutputSchema?: string | null;
   }>,
@@ -280,6 +314,7 @@ export function toProposals(
       stage: entry.stage ?? 0,
       context: entry.context ?? [],
       allowedTools: entry.allowedTools ?? [],
+      skills: entry.skills ?? [],
       completionCriteria: entry.completionCriteria ?? {},
       expectedOutputSchema: parseExpectedOutputSchema(entry.expectedOutputSchema),
     }),
@@ -740,6 +775,13 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
               .max(30)
               .default([])
               .describe("The tools this child needs — it can only narrow them."),
+            skills: z
+              .array(z.string().min(1).max(200))
+              .max(20)
+              .default([])
+              .describe(
+                "The slugs of the specialist's skills this child needs — only the ones its capability card lists.",
+              ),
             completionCriteria: z
               .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
               .default({}),
@@ -755,6 +797,12 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
         .max(DELEGATION_CAPS.maxChildrenPerTask),
     });
 
+    // The capability cards of the pool (checklist 4.4): one per Bot the
+    // lead may delegate to — the rostered Bots, or the legacy open pool.
+    // The cards decide what the lead is told about a Bot and whether a
+    // brief asks for something the Bot cannot do.
+    const cards = await loadCapabilityCards(userId, pool.specialists);
+
     const { output } = await generateObjectWithFallback({
       schema,
       modelIds: [...(preferredModel ? [preferredModel] : []), ...FAST_MODELS],
@@ -763,22 +811,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
       usage,
       system:
         "You are the supervisor of a research team. Delegate focused, self-contained sub-tasks to specialists.",
-      prompt: [
-        `Goal: ${goal}`,
-        ``,
-        `Specialists:`,
-        ...pool.specialists.map(
-          (specialist) =>
-            `- ${specialist.id} — ${specialist.name}${specialist.role ? `: ${specialist.role}` : ""}`,
-        ),
-        ``,
-        `Split the goal into ordered stages and delegate one brief per specialist per stage.`,
-        `- At most ${DELEGATION_CAPS.maxChildrenPerTask} children in total; at most ${DELEGATION_CAPS.maxParallelChildren} of them run at the same time.`,
-        `- A later stage waits for the earlier ones: say so with dependsOnStages.`,
-        `- Each brief must be self-contained — the specialist sees only its brief and its own role.`,
-        `- Give distinct angles so the results can be cross-checked.`,
-        `- Name only the tools a specialist really needs. A brief can only narrow the tools it may use.`,
-      ].join("\n"),
+      prompt: buildDelegatePrompt({ goal, cards }),
     });
 
     // The parent's own memory references — a child never gets memory the
@@ -790,6 +823,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
       proposals: toProposals(output.delegations),
       stages: output.stages,
       pool,
+      cards,
       goal,
       parentTaskId: null,
       rootTaskId: null,
@@ -800,11 +834,19 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     });
 
     // A refused delegation and an exceeded cap are run events, never a
-    // silent drop.
+    // silent drop. The refusal kind makes **access** (a Bot outside the
+    // roster) and **capability** (a Bot that lacks the brief's skill or
+    // tool) distinguishable in the run's timeline.
     for (const refusal of refusals) {
       await appendRunEvent(runId, "error", {
         node: "delegate",
         refusal: refusal.reason,
+        refusalKind:
+          refusal.reason === "not_in_pool"
+            ? "access"
+            : refusal.reason === "capability"
+              ? "capability"
+              : "proposal",
         agentId: refusal.agentId,
         message: refusal.message,
       });

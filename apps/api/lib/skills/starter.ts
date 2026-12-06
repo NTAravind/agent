@@ -1,5 +1,6 @@
 import { composeSkillFile, parseSkillFile, upsertSkillIndex } from "@/lib/skills/sync";
 import { fetchVaultFile, isVaultConfigured, putVaultFile } from "@/lib/vault/github";
+import { supabaseAdmin } from "@/lib/supabase/server";
 
 /**
  * The starter skills (Phase 4, step 3).
@@ -182,4 +183,74 @@ export async function seedStarterSkills(
   }
 
   return results;
+}
+
+// --- Attaching the starter skills to a Bot ----------------------------------
+
+/** The collaborators of the assignment (injected in the unit tests). */
+export type AssignStarterDeps = {
+  /** The ids of the user's skills with these slugs. */
+  skillIds?: (userId: string, slugs: string[]) => Promise<string[]>;
+  /** Adds the assignments — never removes one. */
+  assign?: (userId: string, agentId: string, skillIds: string[]) => Promise<void>;
+};
+
+/** What the assignment did. */
+export type AssignStarterResult = {
+  agentId: string;
+  /** The slugs that were attached. */
+  assigned: string[];
+  /** The slugs that were already attached. */
+  skipped: string[];
+};
+
+/**
+ * Attaches the starter skills to a Bot (checklist 4.1 — `agent_skills`).
+ *
+ * **Additive**: the Bot keeps the skills it already had, and a skill that is
+ * already attached is not attached twice. The assignment uses the same
+ * `agent_skills` table the app's "assign skills" screen writes, so the row
+ * is the same row.
+ */
+export async function assignStarterSkills(
+  userId: string,
+  agentId: string,
+  slugs: readonly string[],
+  deps: AssignStarterDeps = {},
+): Promise<AssignStarterResult> {
+  const wanted = [...new Set(slugs.map((slug) => slug.trim()).filter(Boolean))];
+  if (wanted.length === 0) return { agentId, assigned: [], skipped: [] };
+
+  const skillIds =
+    deps.skillIds ??
+    (async (owner: string, wantedSlugs: string[]) => {
+      const { data } = await supabaseAdmin()
+        .from("skills")
+        .select("id, slug")
+        .eq("user_id", owner)
+        .in("slug", wantedSlugs);
+      return (data ?? []).map((row) => row.id as string);
+    });
+
+  const assign =
+    deps.assign ??
+    (async (owner: string, target: string, ids: string[]) => {
+      if (ids.length === 0) return;
+      // The primary key is (agent_id, skill_id) — duplicates are ignored, so
+      // the assignment is idempotent.
+      await supabaseAdmin()
+        .from("agent_skills")
+        .upsert(
+          ids.map((skillId) => ({
+            agent_id: target,
+            skill_id: skillId,
+            enabled: true,
+          })),
+          { onConflict: "agent_id,skill_id", ignoreDuplicates: true },
+        );
+    });
+
+  const ids = await skillIds(userId, wanted);
+  await assign(userId, agentId, ids);
+  return { agentId, assigned: wanted, skipped: [] };
 }

@@ -5,6 +5,7 @@ import {
   ProposedBriefSchema,
   type ProposedBrief,
 } from "@/lib/agent/brief";
+import { checkCapability, type CapabilityCard } from "@/lib/agent/capability";
 import { canDelegateTo, type SpecialistPool } from "@/lib/agent/roster";
 import {
   DELEGATION_CAPS,
@@ -58,7 +59,15 @@ export type DelegationPlan = {
 /** A delegation that was refused (each one becomes a run event). */
 export type DelegationRefusal = {
   agentId: string;
-  reason: "not_in_pool" | "unknown_stage" | "duplicate";
+  /**
+   * Why the delegation was refused:
+   *
+   * - `not_in_pool` — **access**: the Bot is not in the delegation pool;
+   * - `capability` — the Bot is allowed to receive the delegation but it
+   *   lacks a skill or a tool the brief requires;
+   * - `unknown_stage` / `duplicate` — the proposal itself was malformed.
+   */
+  reason: "not_in_pool" | "capability" | "unknown_stage" | "duplicate";
   message: string;
 };
 
@@ -79,6 +88,14 @@ export type BuildPlanInput = {
   stages: TaskStage[];
   /** The pool the lead may delegate to. */
   pool: SpecialistPool;
+  /**
+   * The capability cards of the pool (checklist 4.4). They decide what the
+   * lead may know about a Bot, and — with them — whether a brief asks for
+   * something the target Bot cannot do (the **capability** refusal).
+   *
+   * Without cards there is no capability check: only the access check runs.
+   */
+  cards?: readonly CapabilityCard[];
   /** The user's goal (the padded briefs carry it). */
   goal: string;
   /** The task that delegated (null for a root). */
@@ -126,17 +143,38 @@ export function buildDelegationPlan(input: BuildPlanInput): BuildPlanResult {
   const refusals: DelegationRefusal[] = [];
   const violations: CapViolation[] = [];
 
-  // 1. The proposals that survive the access and stage checks.
+  // 1. The proposals that survive the access, capability and stage checks.
   const byStage: ProposedBrief[][] = stages.map(() => []);
   const seen = new Set<string>();
+  const cardById = new Map((input.cards ?? []).map((card) => [card.agentId, card]));
   for (const proposal of input.proposals) {
+    // Access first: a Bot outside the pool has no capability card, so the
+    // capability check cannot say anything about it.
     if (!canDelegateTo(input.pool, proposal.agentId)) {
       refusals.push({
         agentId: proposal.agentId,
         reason: "not_in_pool",
-        message: `"${proposal.agentId}" is not in the delegation pool — the delegation was refused.`,
+        message: `"${proposal.agentId}" is not in the delegation pool — the delegation was refused (access).`,
       });
       continue;
+    }
+    // Capability: the brief may only ask for what the Bot actually has.
+    // The check runs only when a card exists — a Bot whose card could not
+    // be read is never refused for a capability it may well have.
+    const card = cardById.get(proposal.agentId);
+    if (card) {
+      const capability = checkCapability(card, {
+        skills: proposal.skills,
+        tools: proposal.allowedTools,
+      });
+      if (!capability.ok) {
+        refusals.push({
+          agentId: proposal.agentId,
+          reason: "capability",
+          message: capability.message,
+        });
+        continue;
+      }
     }
     if (proposal.stage >= stages.length) {
       refusals.push({
