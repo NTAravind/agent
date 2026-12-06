@@ -124,19 +124,21 @@ Legend: **[B]** blocks later tasks · **[?]** needs an open question answered fi
 
 ## Phase 6 — Frontend (Bot-centric, real data)
 
+**Phase 6A (done):** the Bot-centric screens on **real reads** — the read routes, the Bot overview, the task history and detail, the global approvals inbox, the workspace files, the `task-complete` card and the honest degradation. The remaining Phase 6 scope (the browser / shell surfaces) is **not started** — it is Phase 6B, and it stops before Phase 7.
+
 | # | Task | Acceptance criterion | Test |
 |---|---|---|---|
-| 6.1 **[B]** | Bot overview screen from real reads: current task + status, progress, active specialists, recent activity, pending approvals, completed tasks, generated files, memory, skills, routines | Zero placeholder data; every row traces to an API response | Component tests with fixture API; manual pass |
-| 6.2 | Task history view **separate** from the Bot's conversation | Two distinct routes; conversation unaffected by history view | Navigation test + existing chat regression |
-| 6.3 | **[Q16]** Global approvals inbox (`GET /api/approvals`) | Pending approvals for all Bots visible and decidable from one place | Route + UI test; decision resumes run (existing `approval/decided`) |
-| 6.4 | **[D7]** Mobile chat keeps `message.run_id` | History mapping passes `run_id` through; "View task" links to the right run | Unit on mapper + manual deep-link |
-| 6.5 | `task-complete` card rendering ("*<Bot> completed your task*" + Open chat) | Tap opens the conversation at the card | Component test |
-| 6.6 | Workspace file review UI (per-file Keep/Discard from the approval `edits` payload) | Renders every file with path/author/size; submitting writes decisions | Component test with batch fixture |
-| 6.7 | Disabled-backend honesty (spec §0.5) | Surfaces where browser/shell unavailable say so explicitly | UI state test |
-| 6.8 | Design-system compliance | Uses existing tokens/components; unrelated screens untouched | Review + `npx expo lint`, `npx tsc --noEmit` |
-| 6.9 | Realtime/polling decision **[?Q17]** | Documented approach; stale-status window bounded | Doc row + manual timing check |
+| 6.1 **[B]** | Bot overview screen from real reads: current task + status, progress, active specialists, recent activity, pending approvals, completed tasks, generated files, memory, skills, routines | Zero placeholder data; every row traces to an API response | Component tests with fixture API; manual pass — **done (6A)** except **memory**: there is no Bot-scoped memory read path, so the section is **absent** rather than faked. One bounded read (`GET /api/agents/:id/overview`), polled 10 s while focused (30 s after an error) |
+| 6.2 | Task history view **separate** from the Bot's conversation | Two distinct routes; conversation unaffected by history view | Navigation test + existing chat regression — **done (6A)**: `/agents/<id>/tasks` (the Bot's history) and `/work-tasks/<id>` (the detail) are separate routes; the productivity list (`/tasks`) is untouched and a source-level test proves neither screen touches the chat state |
+| 6.3 | **[Q16]** Global approvals inbox (`GET /api/approvals`) | Pending approvals for all Bots visible and decidable from one place | Route + UI test; decision resumes run (existing `approval/decided`) — **done (6A)**: the inbox reads the grouped `GET /api/approvals/inbox` (one entry per batch, one per lone approval), decides through the **existing** routes (`POST /api/approvals/:id`, `POST /api/approvals/batch/:batchId`) and refetches after every decision; the More hub carries the badge count |
+| 6.4 | **[D7]** Mobile chat keeps `message.run_id` | History mapping passes `run_id` through; "View task" links to the right run | Unit on mapper + manual deep-link — **done (6A)**: the mapper (`apps/mobile/src/lib/chat-mapper.ts`) keeps `run_id`; the card's **View task** opens the task detail (which opens the existing run timeline of the attempt) and **Open chat** opens the conversation |
+| 6.5 | `task-complete` card rendering ("*<Bot> completed your task*" + Open chat) | Tap opens the conversation at the card | Component test — **done (6A)**: the card renders the Bot's name and the honest status (completed / failed / awaiting review), with **View task** + **Open chat**; the **latest attempt wins** per task, so a refetched history never shows the card twice |
+| 6.6 | Workspace file review UI (per-file Keep/Discard from the approval `edits` payload) | Renders every file with path/author/size; submitting writes decisions | Component test with batch fixture — **done (5A card + 6A inbox)**: the per-file Keep/Discard decision is the existing **Review Files** batch card, now reachable from the global approvals inbox; Phase 6A adds the **files screen** (pending review + kept files, plain-text content, confirmed delete, the quota) |
+| 6.7 | Disabled-backend honesty (spec §0.5) | Surfaces where browser/shell unavailable say so explicitly | UI state test — **done (6A)**: the workspace is off by default — the More hub hides the files entry and the screen says "The workspace is switched off" (never an empty list); a call the run only **recorded** is labelled "Recorded, not run" with its exact arguments; the browser/shell surfaces are Phase 6B |
+| 6.8 | Design-system compliance | Uses existing tokens/components; unrelated screens untouched | Review + `npx expo lint`, `npx tsc --noEmit` — **done (6A)**: the existing design system only, **no new UI library**; the unrelated screens are untouched; `expo lint` 0 errors / 37 warnings (the baseline), `tsc --noEmit` clean for the API and the app |
+| 6.9 | Realtime/polling decision **[?Q17]** | Documented approach; stale-status window bounded | Doc row + manual timing check — **decided (Q17 option c)**: **polling, not Realtime** — 10 s while focused, 30 s after a failed read, stopped on blur; the stale-status window is ≤ 10 s while a screen is open. The workspace flag and the hub badge re-read every 60 s |
 
-**Phase 6 exit:** Bot-centric screens working against real data (spec §11).
+**Phase 6 exit:** Bot-centric screens working against real data (spec §11) — **6A done; 6B (the browser / shell surfaces) not started.**
 
 ---
 

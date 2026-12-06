@@ -787,7 +787,7 @@ A finished work task announces itself in its conversation with one message part 
 
 - Only the **root** task posts a card — a delegated child is internal; the lead's report speaks for it.
 - The message id is derived from the run id, so a retried write updates the same row: the card appears **once**, and it never overwrites the answer (the answer uses the run id as its message id).
-- The app does not render it yet (Phase 6 renders "*<Bot> completed your task*" + **Open chat**); the part round-trips through `GET /api/threads/:id` untouched.
+- The app renders it (Phase 6A): the chat maps the stored part through `apps/mobile/src/lib/chat-mapper.ts` and shows "*<Bot> completed your task*" with **View task** and **Open chat**. The card is keyed by `work_task_id` and the **latest** attempt wins — a refetched history never shows it twice.
 
 ---
 
@@ -868,11 +868,25 @@ apps/api/app/api/approvals/batch/[batchId]/route.ts   the batch card GET + the o
 apps/mobile/src/components/approval-batch-card.tsx    the batch card (presentational)
 apps/mobile/src/lib/approval-batch.ts                 the card's pure rules (the approve-all scope, the file item)
 apps/api/lib/work-tasks/          status writer + storage + the run→task sync
+apps/api/lib/bot-views/           the Bot-centric read layer (Phase 6A)
+  types.ts           the store interface the reads are written against
+  store.ts           the Supabase implementation (every read filters user_id)
+  work-tasks.ts      the task list + the task detail (the tree, the attempts)
+  overview.ts        the Bot overview — one bounded read for the whole screen
+  inbox.ts           the global approvals inbox (grouped, urgency order)
+apps/api/lib/workspace/user-files.ts   the user-scoped workspace (list / read / delete)
 apps/api/lib/routines/             the scheduler (fire, outcome), the store, the run history
 apps/api/lib/skills/starter.ts     the six starter skills + the opt-in seed
 apps/api/lib/models/{fallback,generate,registry,capability}.ts
 apps/api/app/api/agents/run/route.ts
 apps/api/app/api/chat/...
+apps/mobile/src/components/approval-batch-card.tsx    the batch card (presentational)
+apps/mobile/src/lib/approval-batch.ts                 the card's pure rules (the approve-all scope, the file item)
+apps/mobile/src/components/approval-card.tsx         the single-approval card (presentational)
+apps/mobile/src/components/{bot-overview,task-list,task-detail}.tsx   the Bot-centric views
+apps/mobile/src/components/approvals-inbox-list.tsx   the inbox list (it reuses the two cards)
+apps/mobile/src/components/workspace-files-list.tsx   the workspace files (the list + the delete confirm)
+apps/mobile/src/lib/{chat-mapper,approvals-inbox,workspace-files}.ts   the pure rules of the views
 ```
 
 ---
@@ -906,6 +920,9 @@ apps/api/app/api/chat/...
 25. **The workspace is off unless `WORKSPACE_BACKEND=supabase`.** Off means the `ws_*` tools are not offered, no row is written and no card is raised — never "it silently works".
 26. **Keeping a file is the user's decision, and the server's call.** `workspace_keep_file` is server-only: a model may never call it, and the gate refuses a forced call with `server_only`. The approved row is what authorizes the keep, and it runs through the shared gate + exec (digest binding, `K`, consume-after-effect).
 27. **The root reviews the tree.** Only the top-level run of a workspace root raises the Review Files card; a delegated child never does. An unattended run (a routine fire) never parks — its files wait for the TTL.
+28. **A read route reads only the caller's rows.** Every read of the Bot-centric layer filters `user_id`, and a foreign row is a **404**, never a 403 — the caller learns nothing about it.
+29. **The client never writes the harness's tables.** `work_tasks`, `workspace_files` and `approvals` are written by the server only; the app goes through a route. The one Phase 6A write — the workspace delete — is owner-only, needs no approval and is idempotent.
+30. **The approvals inbox decides nothing of its own.** It renders the existing cards with the server's own rows and its decisions leave through the existing routes; a second approval mechanism may never appear.
 
 ---
 
@@ -931,3 +948,31 @@ persist-run-transcript
 ```
 
 That sequence is what the mobile run timeline renders; nodes also emit `perf` events for latency (`appendPerfRunEvent`).
+
+---
+
+## 17. The Bot-centric read layer (Phase 6A)
+
+Phase 6A adds the **reads** the Bot-centric screens need — one bounded route per screen, no fan-out — and exactly **one** write (the workspace delete). It adds no orchestration, no execution of a queued action, no Realtime and no memory browser.
+
+| Route | Method | Reads | Returns |
+|---|---|---|---|
+| `/api/work-tasks` | GET | `work_tasks` (+ the run counts) | one page of the caller's tasks (`agent_id`, `status`, `root_only`, `limit`, `offset`) |
+| `/api/work-tasks/:id` | GET | the task, its tree, its runs, its approvals summary, the run results | the task, the tree, the attempts (one row per run), the result (`answer`, `not_executed`, `workspace_files`) and the stages of the plan |
+| `/api/agents/:id/overview` | GET | the live task, the tree, the runs, the events, the approvals, the files, the routines | **one** payload for the whole Bot screen |
+| `/api/approvals/inbox` | GET | the caller's pending approvals, grouped | one entry per batch, one per lone approval — with the Bot, the task, the age and the TTL; sorted by urgency (the soonest expiry first) |
+| `/api/workspace/files` | GET | the caller's `workspace_files` rows | the pending-review and kept files, the used bytes and the quota — and `enabled: false` when the workspace is off |
+| `/api/workspace/files/:id/content` | GET | the object of one file | the file's **text**, with the untrusted notice; a non-text media type and an oversized file are refused |
+| `/api/workspace/files/:id` | DELETE | the object + the row | `{ deleted, alreadyDeleted }` — the object goes first, then the row says `discarded` |
+
+**The rules every route follows**
+
+1. `requireUser(request)` first; every read carries an explicit `.eq("user_id", user.id)`. A row that is not the caller's is **404**, never 403 — the caller learns nothing about it.
+2. The query is parsed with a **shared zod schema** (`packages/shared/src/bot-views.ts`): the request schemas use the URL spelling (`agent_id`, `root_only`), the response schemas camelCase. The app and the API therefore cannot drift.
+3. **The client never writes** `work_tasks`, `workspace_files` or `approvals` directly. The only new write is the workspace delete, and it needs **no approval**: it frees the caller's own quota, it is owner-only and it is idempotent.
+4. The inbox adds **no decision logic**. A batch entry carries the very `BatchView` the existing `ApprovalBatchCard` renders, a lone approval carries the stored row, and the decisions leave through the **existing** routes (`POST /api/approvals/:id`, `POST /api/approvals/batch/:batchId`). The card is adapted, never forked.
+5. `work_tasks.result` is **never written** today — the answer, `not_executed` and the file manifest live in the run results, so the task detail derives its result from the tree's runs.
+
+**Polling, not Realtime** (Q17 option c): the screens poll **only while focused** — 10 s, 30 s after a failed read, stopped on blur (`useFocusedPoll`). The push that already arrives on a transition keeps working; the stale-status window is therefore ≤ 10 s while a screen is open.
+
+**The honest degradation is part of the contract**: the workspace is off unless `WORKSPACE_BACKEND=supabase` (§6.2) — the files route answers `enabled: false`, the app hides the files entry and the screen says the workspace is off; a call the run only **recorded** is labelled "Recorded, not run" with its exact arguments; a task that has not started says "Not started", never "Running".
