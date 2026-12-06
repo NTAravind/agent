@@ -634,7 +634,6 @@ export async function readWorkspaceFile(
   relative: string,
   deps: WorkspaceDeps = {},
 ): Promise<WorkspaceReadResult | null> {
-  const store = deps.store ?? supabaseWorkspaceStore;
   const storage = deps.storage ?? supabaseWorkspaceStorage;
   const row = await findWorkspaceFile(context, relative, deps);
   if (!row) return null;
@@ -762,7 +761,13 @@ export async function manifestForRun(
   }>
 > {
   const entries = await manifestForRunDetailed(runId, deps);
-  return entries.map(({ private: _private, ...entry }) => entry);
+  // The manifest never carries the privacy flag: a cross-member reader sees
+  // the file, never the flag that decided it.
+  return entries.map((entry) => {
+    const { private: _private, ...rest } = entry;
+    void _private;
+    return rest;
+  });
 }
 
 /** The files of a workspace that are waiting for a review decision. */

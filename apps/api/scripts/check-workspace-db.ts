@@ -20,11 +20,19 @@
  *   C. the owner can read their own rows and a foreign owner's row is
  *      invisible;
  *   D. a client cannot read an object under another user's folder, and
- *      cannot update or delete a storage object.
+ *      cannot update or delete a storage object;
+ *   E. the **Review Files** decision (step 4) on the real project: the
+ *      approvals table carries every column the review row writes, the
+ *      pending rows are unique per (run, tool, digest), the path and the
+ *      status of a workspace file are closed, the service role (and only the
+ *      service role) may write `kept`, and the real TTL purge throws an
+ *      expired file away — row first, object second — and is idempotent.
  *
  * The rows and the objects it creates are removed again.
  */
 import { Client, Pool } from "pg";
+
+import { purgeExpiredWorkspaceFiles } from "../lib/workspace/service";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -363,11 +371,116 @@ async function main(): Promise<void> {
     `status=${stillThere.status}`,
   );
 
+  // --- E. the Review Files decision on the real project ---------------------
+  // The review reuses the Phase 3B approvals table: one row per file, the
+  // args bound to the digest the user approved.
+  const approvalColumns = await client.query(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'approvals'`,
+  );
+  const columnNames = (approvalColumns.rows as Array<{ column_name: string }>).map(
+    (row) => row.column_name,
+  );
+  const needed = ["batch_id", "args_digest", "expires_at", "flagged", "flags", "consumed_at"];
+  const missing = needed.filter((name) => !columnNames.includes(name));
+  check(
+    "the approvals table carries every column the review row writes",
+    missing.length === 0,
+    missing.length > 0 ? `missing: ${missing.join(", ")}` : needed.join(", "),
+  );
+
+  const pendingIndex = await client.query(
+    `select indexdef from pg_indexes
+      where tablename = 'approvals' and indexname = 'idx_approvals_pending_unique'`,
+  );
+  const indexDef = String(pendingIndex.rows[0]?.indexdef ?? "");
+  check(
+    "the pending rows are unique per (run, tool, digest) — two files, two rows",
+    indexDef.includes("UNIQUE") &&
+      indexDef.includes("run_id") &&
+      indexDef.includes("tool_name") &&
+      indexDef.includes("args_digest"),
+    indexDef || "(no index)",
+  );
+
+  const duplicate = await client
+    .query(
+      `insert into workspace_files (user_id, path, mime, size, content_hash, status)
+       values ($1, $2, 'text/plain', 5, 'deadbeef', 'temp')`,
+      [userId, `${userId}/root-1/.temp/note.txt`],
+    )
+    .then(() => null, (error: { code?: string }) => error);
+  check(
+    "a duplicate (user_id, path) fails with 23505",
+    (duplicate as { code?: string } | null)?.code === "23505",
+    (duplicate as { code?: string } | null)?.code ?? "no error",
+  );
+
+  const badStatus = await client
+    .query(
+      `insert into workspace_files (user_id, path, mime, size, content_hash, status)
+       values ($1, $2, 'text/plain', 5, 'deadbeef', 'kept_whenever')`,
+      [userId, `${userId}/root-1/.temp/bad-status.txt`],
+    )
+    .then(() => null, (error: { code?: string }) => error);
+  check(
+    "an unknown status fails with 23514 — the vocabulary is closed",
+    (badStatus as { code?: string } | null)?.code === "23514",
+    (badStatus as { code?: string } | null)?.code ?? "no error",
+  );
+
+  const serverKeep = await client.query(
+    `update workspace_files set status = 'kept', expires_at = null where id = $1 returning status`,
+    [fileId],
+  );
+  check(
+    "the service role can perform the keep's write (status → kept)",
+    serverKeep.rows[0]?.status === "kept",
+    `status=${serverKeep.rows[0]?.status}`,
+  );
+
+  // The TTL purge (the crash path) against the real project: an expired
+  // temporary file is marked `discarded` and its object is removed; a second
+  // tick finds nothing left to do.
+  const expiredPath = `${userId}/root-1/.temp/expired.txt`;
+  await storage(SERVICE_ROLE as string, "POST", expiredPath, "expired");
+  const expiredRow = await client.query(
+    `insert into workspace_files (user_id, path, mime, size, content_hash, status, expires_at)
+     values ($1, $2, 'text/plain', 7, 'expiredhash', 'temp', now() - interval '1 hour')
+     returning id`,
+    [userId, expiredPath],
+  );
+  const expiredId = expiredRow.rows[0]?.id as string;
+  const purge = await purgeExpiredWorkspaceFiles();
+  const afterPurge = await client.query(
+    `select status from workspace_files where id = $1`,
+    [expiredId],
+  );
+  check(
+    "the real purge marks the expired file discarded",
+    afterPurge.rows[0]?.status === "discarded",
+    `scanned=${purge.scanned} discarded=${purge.discarded} failed=${purge.failed}`,
+  );
+  const goneObject = await storage(SERVICE_ROLE as string, "GET", expiredPath);
+  check(
+    "the real purge removes the expired object",
+    !goneObject.ok,
+    `status=${goneObject.status}`,
+  );
+  const secondPurge = await purgeExpiredWorkspaceFiles();
+  check(
+    "a second purge tick finds nothing left to do",
+    secondPurge.discarded === 0,
+    `discarded=${secondPurge.discarded}`,
+  );
+
   // ---------------------------------------------------------------- clean up
   await storage(SERVICE_ROLE as string, "DELETE", ownObject);
   await storage(SERVICE_ROLE as string, "DELETE", foreignObject);
+  await storage(SERVICE_ROLE as string, "DELETE", expiredPath);
   await client.query(`delete from workspace_files where id = $1`, [fileId]);
-  console.log("\nCleaned up: the objects and the workspace_files row.");
+  await client.query(`delete from workspace_files where id = $1`, [expiredId]);
+  console.log("\nCleaned up: the objects and the workspace_files rows.");
 
   const failed = checks.filter((entry) => !entry.ok);
   console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);

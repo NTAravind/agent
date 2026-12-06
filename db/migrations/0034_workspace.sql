@@ -30,6 +30,7 @@
 -- Apply with the other migrations (supabase db push | Supabase SQL editor).
 --
 -- ROLLBACK:
+--   set storage.allow_delete_query = 'true';   -- storage protects its own tables
 --   drop table if exists workspace_files cascade;
 --   delete from storage.buckets where id = 'workspace';
 --   drop policy if exists workspace_read_own on storage.objects;

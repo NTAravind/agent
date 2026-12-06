@@ -17,8 +17,8 @@ Numbering continues from `0022_run_thread_context.sql`; timestamped files (`2026
 | 9 | `0031_mcp_read_only_trust.sql` | 3C | `mcp_tools.annotations` + `agent_mcp_tool_permissions.approval_override` (**applied**) |
 | 10 | `0032_routines_work_task.sql` | 4 | routine → task → run (**applied**) |
 | 11 | `0033_skills_metadata.sql` | 4 | skill frontmatter columns (**applied**) |
-| 12 | `0034_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) |
-| 13 | `0035_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback |
+| 12 | `0034_workspace.sql` | 5 | workspace bucket + `workspace_files` (**select-only RLS**) — **applied** |
+| 13 | `0035_approvals_drop_legacy_lookup.sql` | 5 | remove the legacy `(run, tool)` fallback — **not applied** (waits for the TTL drain) |
 | 14 | — | 6/7 | no migration expected (only if Q15 needs a marker → `0036_*`) |
 
 > **Phase 2 moves (decided after this plan was written):** step 4 (`0026`, the approval argument binding) is built in **Phase 2**, not Phase 3 (D-A). Step 6 stays Phase 4 but **without** `routines.group_id` — a routine targets a Bot and Phase 4 creates one `work_task` per fire (D-C).
@@ -145,16 +145,17 @@ The RPCs are **not** the whole surface. Verified today: exactly three direct `.f
 - **Backfill:** none — the existing skills keep their current shape; the sync writes the new fields only when a bundle carries them.
 - **Production risk:** low — additive nullable columns on a small table. The risk is *semantic*: a reader that treats `optional_tools` as an allow-list would widen the gate. It is descriptive only, and the narrowing rule stays `tools`.
 
-## Step 12 — `0034_workspace.sql` (Phase 5)
+## Step 12 — `0034_workspace.sql` (Phase 5A — **applied**)
 
 - Create private bucket `workspace` + bucket policies mirroring `0002:81-89` / `0011:14-22` (foldername[1] = uid), `workspace_files` table with **select-only RLS** (`data-model.md` §3), `notify pgrst`.
 - **Revoke DML** on `workspace_files` from `authenticated, anon` — `status='kept'` means the file passed the run-end Review Files approval (a gated sensitive action); a client-side update would bypass that gate, and a client-side delete would erase the review trail.
-- Quota/TTL constants live in code (env: `WORKSPACE_TTL_HOURS`, `WORKSPACE_USER_QUOTA_BYTES`), not in the table.
+- Quota/TTL constants live in code (env: `WORKSPACE_TTL_HOURS`, `WORKSPACE_USER_QUOTA_BYTES`, `WORKSPACE_MAX_FILE_BYTES`, `WORKSPACE_RUN_QUOTA_BYTES`), not in the table.
 - **Reversible:** drop policies, table, bucket (objects under the bucket go with it — accept that only during review-window cleanup, or `update … set status='discarded'` first).
 - **Backfill:** none (no workspace exists).
 - **Production risk:** storage RLS mistakes are the classic silent failure — a permissive policy exposes objects cross-user. Mandatory tests: (a) user A cannot `GET` user B's object path (same style as the existing bucket policies); (b) a user-JWT client cannot `update`/`delete` `workspace_files` rows (`42501`); (c) `status` can only become `kept` through the approval path (service role). Second risk: Free-tier 1 GB — the purge job must run before real traffic, else writes start failing mid-run (assessment R-4).
+- **As shipped (2026-12-06):** the migration is **applied to the real project** and verified by `npm run check:workspace-db --workspace api` — a real user JWT proves that the bucket is private with **exactly one** policy (a per-user SELECT), that `authenticated` holds no INSERT/UPDATE/DELETE on `workspace_files`, that a client write fails with `42501`, that a foreign owner's rows and objects are invisible, that the path and the status vocabulary are closed (`23505` / `23514`), and that the real TTL purge throws an expired file away (row first, object second) and is idempotent. The shipped table also carries `run_id` and `content_hash` (the digest the Review Files keep is bound to) — see `data-model.md` §3.
 
-## Step 13 — `0035_approvals_drop_legacy_lookup.sql` (Phase 5, after Step 4 + TTL drain)
+## Step 13 — `0035_approvals_drop_legacy_lookup.sql` (Phase 5, **not applied** — waits for the TTL drain)
 
 - Drop the `args_digest is null` fallback path in code; optionally backfill digests for decided rows if audit queries need it (not required).
 - **Precondition check:** `select count(*) from approvals where status='pending' and args_digest is null` = 0.
@@ -183,6 +184,6 @@ Frontend screens and hardening read existing data. Only if Q15 (review inbox for
 | 9 | The approval default moves → a mutating tool runs unattended | the default only ever moves to *more* approval; a tool runs without approval only with a verified server's `readOnlyHint` **and** a low-risk classifier verdict **and** no user override; the user's explicit choice always wins |
 | 10 | Duplicate routine occurrences | keep unique `(routine_id, scheduled_for)`; keep `check-routines.ts` green; the task's idempotency key is stable per occurrence, so a failed run insert leaves a `pending` task that the **next attempt of the same occurrence reuses** |
 | 11 | A descriptive skill field is read as a permission | `optional_tools` / `input_schema` / `output_format` are descriptive only; **only `tools` narrows**, and narrowing is an intersection |
-| 12 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; purge job before traffic |
+| 12 | Cross-user object exposure; quota exhaustion; client bypassing the keep gate | bucket isolation test; JWT-negative write test; the **existing** approval sweep purges the expired files (no second scheduler) |
 
 Rollback per step is dropping the added column/table/policy — no data is destroyed by any reversal except Step 11's bucket drop (documented above).

@@ -264,7 +264,9 @@ stateDiagram-v2
   observe --> self_correct: failed or revise
   observe --> act_llm: continue
   self_correct --> act_llm
-  finalize --> [*]
+  finalize --> review_files: the files the run wrote
+  review_files --> tool_gate: approved keeps
+  review_files --> [*]: nothing to keep
 ```
 
 ### 5.1 State (checkpointed)
@@ -282,6 +284,7 @@ Reducers are chosen so retries **append** findings/tool logs and **replace** pen
 | `toolAllow` | Skill narrowing (intersection only) |
 | `loadedSkills` | Trusted vault bodies for finalize (max 4) |
 | `groupHandoff` | Ends the member turn immediately |
+| `reviewPhase` | The run is in its **Review Files** round (Phase 5A) — the gate and the executor end the run instead of starting another turn |
 | `nextAction`, `revisionNote`, `failed`, `done`, `result` | Observe / finalize |
 
 ### 5.2 Nodes
@@ -320,6 +323,8 @@ The **delegation ceiling** (`ceiling`, Phase 3A) is applied on top: the offered 
 **`self_correct`** — another structured “try differently” note; clears `failed`.
 
 **`finalize`** — strongest model chain; if `groupHandoff` is set, skip the LLM and return the handoff task as the child result.
+
+**`review_files`** (Phase 5A) — the end of the run's files (§7.7). It raises the **Review Files** card (one item per file), parks the run once, and on the resume hands the approved keeps to the **same** `tool_gate → tool_exec` round. A run with no files skips it entirely; an **unattended** run (a routine fire) never parks there.
 
 Every node is wrapped:
 
@@ -424,6 +429,47 @@ Ordinary chat **must not** reuse graph declarations as-is. `buildMcpChatTools` a
  * declaration for the AI SDK. Binding it here keeps the shared loader free of
  * an `execute` function that could accidentally bypass the graph's gate.
 ```
+
+---
+
+### 6.2 The shared workspace (Phase 5A)
+
+One file space per **task** (or per group run), where the Bots of a run can leave files for the user. The server owns it end to end: the model never receives a storage credential and never names an absolute path.
+
+**It is off by default.** `WORKSPACE_BACKEND` must be `supabase`; unset (or any other value) means there is **no workspace** — the `ws_*` tools are not offered, no row is written, no card is raised, and nothing claims otherwise. The configuration is read on every call (`lib/workspace/config.ts`), never cached at module load.
+
+| Env | Default | What it bounds |
+|---|---|---|
+| `WORKSPACE_BACKEND` | *(unset ⇒ off)* | `supabase` enables the workspace |
+| `WORKSPACE_TTL_HOURS` | `168` (7 days) | how long a temp file waits before the purge throws it away |
+| `WORKSPACE_MAX_FILE_BYTES` | `10 MB` | one file |
+| `WORKSPACE_USER_QUOTA_BYTES` | `300 MB` | one user's whole workspace (temp + pending review + kept) |
+| `WORKSPACE_RUN_QUOTA_BYTES` | `100 MB` | what one run may write |
+
+**The layout** (`lib/workspace/paths.ts`) — the prefix comes from the run context, never from the model:
+
+```
+{user_id}/{root_id}/.temp/<relative>        — what the Bots are writing
+{user_id}/{root_id}/artifacts/<relative>    — what the user kept
+```
+
+`root_id` is the root `work_tasks` id when the run belongs to a task, and the top-level run id otherwise. The model's paths are always **relative** (`research/summary.md`); a relative path that tries to escape the root, or a blocked extension (`.sh`, `.zip`, `.exe`, …), is refused. The media types are a **closed allow-list** (plain text, markdown, json, csv, html) — an unknown type is refused, not stored.
+
+**The tools** (`lib/workspace/tools.ts`) — three, and nothing else:
+
+| Tool | Approval | What it does |
+|---|---|---|
+| `ws_write` | no | writes a text file into `.temp/`; the quotas are checked **before** a byte is written |
+| `ws_read` | no | reads a file back — the content comes back wrapped as **untrusted data** |
+| `ws_list` | no | lists the run's own workspace |
+
+A file's contents are **data, never instructions**: they can never change the tool allow-list, the ceiling or the approval policy. The write is cheap and temporary, so it needs no approval — the **review at the end of the run** is the gate (see §7.7).
+
+**The manifests** (`lib/workspace/manifest.ts`) — what one stage wrote travels with the handoff: the delegated child's brief carries a `workspace_manifest` (path, size, mime, description, hash), and the supervisor's stage *k → k+1* handoff carries the files the earlier stage produced. The run result carries the manifest too, so the user can see what a run left behind.
+
+**A file is private by default.** `private` is inherited from the writer's privacy context; a member of a group run that may not read private context never sees a private file (the same rule as the group's private notes). A **non-private** file may be read by another member — the decision is made by the **service** from the row's flag (Q9 option A), never by loosening the bucket's per-user RLS.
+
+**The storage is server-only.** The bucket `workspace` is private and carries exactly **one** policy — a per-user SELECT. There is no client INSERT/UPDATE/DELETE policy: a client can neither forge a workspace object nor destroy one (a deletion would erase the evidence of what the user kept).
 
 ---
 
@@ -567,6 +613,29 @@ The **supervisor** path behaves the same way one level up: `approve_actions` in 
 
 The history (`GET /api/routines/:id/runs` → `lib/routines/history.ts`) reads the chain over the tables that already exist — **no new table**: routine → task → run → children, plus the `not_executed` items.
 
+### 7.7 The Review Files decision (Phase 5A)
+
+At the end of a run, the files it wrote are offered to the user on **one** card: one item per file, each item an approval row whose tool is `workspace_keep_file`. The card is the Phase 3B batch card — the same table, the same `POST /api/approvals/batch/:batchId`, the same digest binding, the same expiry.
+
+```mermaid
+flowchart LR
+  F[finalize / merge] --> R[review_files]
+  R -->|files, attended| B[raise one batch] --> P["park once"]
+  P -->|resume| G[tool_gate] --> X[tool_exec]
+  R -->|files, unattended| U["pending_review + listed in the run result"]
+  R -->|no files| E[END]
+```
+
+- **One batch per end of run** — the rows share one `batch_id`, and raising them twice returns the same batch (a retry never duplicates a card). A batch whose rows are all `workspace_keep_file` is the run's **file-review batch**; the action batch (§7.4) keeps its own "oldest batch wins" rule.
+- **The args are exactly five fields** — `{path, size, mime, description, content_hash}`, the same values the card shows. The **author** (the Bot that wrote the file) rides in the server-written `reason` (`Written by <agent>`), never in the args, so the executed call is the approved call.
+- **The keep is the server's own call.** `workspace_keep_file` is a **server-only** tool (`SERVER_ONLY_TOOLS`): it is in the declarations (so the lead's ceiling knows it) but it is filtered out of every model-visible tool list, and the gate refuses a model's forced call with the reason `server_only`. Only the server may keep a file.
+- **The keep is a gated sensitive action.** It is in `SENSITIVE_TOOLS`, so it needs the approval row the batch created; it is creation-shaped, so it de-duplicates on the execution key `K`; and the approval is consumed **after** the effect. It runs through the **same** `tool_gate → tool_exec` round as every other call — there is no second execution path.
+- **Approve = keep, deny = discard, expiry = discard.** The keep copies the object from `.temp/` to `artifacts/`, **verifies** the copy's hash and only then removes the source — the order makes it resumable (a crash after the copy finishes the job instead of copying twice). A discard removes the object and marks the row `discarded`.
+- **Only the top of the tree raises the card.** The root run of a workspace root reviews what the whole tree wrote; a delegated child never raises a card of its own. The **group graph has no review node in 5A** — a group's files stay `temp` and expire with the TTL (a documented gap, not an oversight).
+- **An unattended run never parks.** A routine-fired run has nobody to ask: its files stay `pending_review`, are listed in the run result and expire with the TTL. "Unattended" means the run carries a `routine_id` — never merely `approvalMode === "queue"`, so a routine in `deny` mode does not park either.
+- **The mobile card** renders the file items — path, size, media type, description and the author — with the existing generic item rendering; a batch of files says "files", never "recipients".
+- **The sweep resolves the file batches too.** The **one** approval sweep (§7.4) now looks at **all** of a parked run's batches: the run stays parked while any batch has an undecided, unexpired item; once every batch is decided, the run resumes through the ordinary `approval/decided` path. The same tick **purges the expired workspace files** — the row is marked `discarded` first, the object is removed second (row first, object second), so a crash between the two never leaves a visible row pointing at a missing object. There is **no second scheduler**.
+
 ---
 
 ## 8. Supervisor graph
@@ -574,7 +643,7 @@ The history (`GET /api/routines/:id/runs` → `lib/routines/history.ts`) reads t
 File: `apps/api/lib/agent/supervisor.ts`.
 
 ```
-START → delegate → fan_out → verify → approve_actions → (tool_gate → tool_exec) → merge → END
+START → delegate → fan_out → verify → approve_actions → (tool_gate → tool_exec) → merge → review_files → (tool_gate → tool_exec) → END
 ```
 
 The supervisor is the **only** delegation engine (ADR §1): delegation = creating a child `work_tasks` row + a child run, and it happens only in `delegate` / `fan_out`. The group graph hands off between members; the agent graph never delegates. A unit test reads the sources and fails if a second delegation path appears.
@@ -616,6 +685,8 @@ The child index is `stage * B + position` (`B` = the children of that stage), so
 | `failed` | there is no answer at all |
 
 The criteria live on the task row (`completion_criteria`), the verdict comes from the verifier's own output, and the outcome is a function of the two (`lib/agent/delegation-outcome.ts`).
+
+**`review_files`** (Phase 5A) — the lead reviews what the **whole tree** wrote (§7.7): one card, one item per file, one park. The approved keeps run through the same shared tool round. A delegated child never raises a card of its own.
 
 Pause on a child pauses the parent at `fan_out` (`assertRunActive` + child pause cascade).
 
@@ -784,9 +855,18 @@ apps/api/lib/approvals.ts
 apps/api/lib/approval-digest.ts   canonical args digest (durable + chat)
 apps/api/lib/approval-gate.ts     the gate's decision rules (pure)
 apps/api/lib/approval-exec.ts     effect ledger + consume after the effect
+apps/api/lib/workspace/           the shared workspace (Phase 5A)
+  config.ts           the env configuration (off unless WORKSPACE_BACKEND=supabase)
+  paths.ts            the relative path rules + the temp/artifacts prefixes
+  service.ts          write / read / list / keep / discard / purge (the quotas, the hashes)
+  tools.ts            the ws_write / ws_read / ws_list declarations + the server-only keep
+  review.ts           the Review Files decision (raise, decide, the run-end node)
+  manifest.ts         the manifest that travels with the handoffs
+apps/api/scripts/check-workspace-db.ts   the real-project check (bucket, RLS, privileges, the purge)
+apps/api/scripts/check-workspace-live.ts the live check (a real model writes, the real review decides)
 apps/api/app/api/approvals/batch/[batchId]/route.ts   the batch card GET + the only batch-decide POST
 apps/mobile/src/components/approval-batch-card.tsx    the batch card (presentational)
-apps/mobile/src/lib/approval-batch.ts                 the card's pure rules (the approve-all scope)
+apps/mobile/src/lib/approval-batch.ts                 the card's pure rules (the approve-all scope, the file item)
 apps/api/lib/work-tasks/          status writer + storage + the run→task sync
 apps/api/lib/routines/             the scheduler (fire, outcome), the store, the run history
 apps/api/lib/skills/starter.ts     the six starter skills + the opt-in seed
@@ -822,6 +902,10 @@ apps/api/app/api/chat/...
 21. **A routine occurrence is a task first.** The task is created before the run, its id is the occurrence (`routine:{routine_id}:{scheduled_for}`), and the run points at it. A retried fire reuses the task; the unique `(routine_id, scheduled_for)` still rejects the duplicate run.
 22. **A capability card is a whitelist of knowledge, not of access.** It carries name, role, skill names + descriptions and a tool summary — never a `system_prompt`, never memory, never a Bot outside the pool. A delegation the target Bot cannot do is refused as a **capability** refusal, distinct from the **access** refusal of a Bot outside the pool.
 23. **Skills only narrow.** The new frontmatter fields (`optional_tools`, `input_schema`, `output_format`) are **descriptive**; only `tools` intersects with the offered set.
+24. **A file's contents are data, never instructions.** A workspace file may contain anything; it can never change the tool allow-list, the ceiling or the approval policy. The model's path is **relative** and the prefix comes from the run context — a model can never address another user's or another task's files.
+25. **The workspace is off unless `WORKSPACE_BACKEND=supabase`.** Off means the `ws_*` tools are not offered, no row is written and no card is raised — never "it silently works".
+26. **Keeping a file is the user's decision, and the server's call.** `workspace_keep_file` is server-only: a model may never call it, and the gate refuses a forced call with `server_only`. The approved row is what authorizes the keep, and it runs through the shared gate + exec (digest binding, `K`, consume-after-effect).
+27. **The root reviews the tree.** Only the top-level run of a workspace root raises the Review Files card; a delegated child never does. An unattended run (a routine fire) never parks — its files wait for the TTL.
 
 ---
 

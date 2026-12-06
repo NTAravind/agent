@@ -54,14 +54,17 @@ erDiagram
         uuid created_by_agent FK
         uuid work_task_id FK
         uuid group_run_id FK
+        uuid run_id FK
         text mime
         bigint size
+        text content_hash
         text status
         text description
         boolean private
         boolean deliverable
         timestamptz expires_at
         timestamptz created_at
+        timestamptz updated_at
     }
 
     memories {
@@ -175,32 +178,37 @@ The API must still filter `user_id` explicitly on service-role reads (comment co
 
 ## 3. New table: `workspace_files`
 
+> **Shipped (Phase 5A, step 1 — `db/migrations/0034_workspace.sql`, applied to the real project).** The columns, the indexes, the status vocabulary and the RLS below are what the migration actually created; the verified state is in `docs/bots/phase-5a-report.md`.
+
 ### Columns
 
 | Column | Type | Notes |
 |---|---|---|
-| `id` | uuid PK | |
-| `user_id` | uuid NOT NULL | owner |
-| `path` | text NOT NULL | full object path `{user_id}/{root}/...`; unique per user |
-| `created_by_agent` | uuid NULL → `agents` | which Bot wrote it |
+| `id` | uuid PK | `gen_random_uuid()` |
+| `user_id` | uuid NOT NULL → `auth.users` `ON DELETE CASCADE` | owner |
+| `path` | text NOT NULL | full object path `{user_id}/{root_id}/…`; unique per user (`workspace_files_path_unique`) |
+| `created_by_agent` | uuid NULL → `agents` `ON DELETE SET NULL` | which Bot wrote it |
 | `work_task_id` | uuid NULL → `work_tasks` `ON DELETE SET NULL` | root task; NULL for group-run roots |
-| `group_run_id` | uuid NULL → `agent_runs` `ON DELETE SET NULL` | alternate root for group pipelines (no new table — reuses `agent_runs`) |
-| `mime` | text | |
-| `size` | bigint NOT NULL | checked against per-user quota before write |
-| `status` | text NOT NULL | `temp \| pending_review \| kept \| discarded` |
+| `group_run_id` | uuid NULL → `agent_runs` `ON DELETE SET NULL` | the top-level run of the workspace (the group run, or the root run of a task) |
+| `run_id` | uuid NULL → `agent_runs` `ON DELETE SET NULL` | the run that wrote the file |
+| `mime` | text NOT NULL default `'text/plain'` | one of the closed allow-list types (text-like only) |
+| `size` | bigint NOT NULL default 0 | `CHECK (size >= 0)`; checked against the per-user and per-run quotas before the write |
+| `content_hash` | text NOT NULL default `''` | sha256 of the bytes; the review card shows it and the keep action is bound to it |
+| `status` | text NOT NULL default `'temp'` | `temp \| pending_review \| kept \| discarded` (CHECK) |
 | `description` | text | model-written, shown in review |
-| `private` | boolean NOT NULL default true | inherited from writer's privacy context |
-| `deliverable` | boolean NOT NULL default false | immediate prompt at run end |
-| `expires_at` | timestamptz NULL | set on `temp`; purge job deletes object + row |
-| `created_at` | timestamptz | |
+| `private` | boolean NOT NULL default true | inherited from the writer's privacy context |
+| `deliverable` | boolean NOT NULL default false | shown first on the review card |
+| `expires_at` | timestamptz NULL | set on `temp` and on `pending_review`, cleared on `kept` |
+| `created_at` / `updated_at` | timestamptz NOT NULL default now() | `updated_at` by the shared `update_updated_at_column()` trigger (`0018:14-20`, reused — never redefined) |
 
 ### Indexes
 
 ```sql
-idx_workspace_files_user_status   (user_id, status, created_at DESC)
-idx_workspace_files_task          (work_task_id) WHERE work_task_id IS NOT NULL
-idx_workspace_files_expiry        (expires_at)   WHERE expires_at IS NOT NULL AND status IN ('temp','pending_review')
-idx_workspace_files_path          UNIQUE (user_id, path)
+idx_workspace_files_root     (user_id, group_run_id, work_task_id)
+idx_workspace_files_run      (run_id) WHERE run_id IS NOT NULL
+idx_workspace_files_expiry   (expires_at) WHERE status IN ('temp','pending_review') AND expires_at IS NOT NULL
+idx_workspace_files_status   (user_id, status)
+-- plus the unique constraint workspace_files_path_unique (user_id, path)
 ```
 
 ### RLS — authenticated clients get **SELECT only**
@@ -210,25 +218,23 @@ alter table workspace_files enable row level security;
 
 drop policy if exists workspace_files_select_own on workspace_files;
 create policy workspace_files_select_own on workspace_files
-  for select using (
-    user_id = auth.uid()
-    AND (private OR EXISTS (/* non-private read path — Phase 5 refines for group members */))
-  );
+  for select using (user_id = auth.uid());
 
 revoke insert, update, delete on table workspace_files from authenticated, anon;
+grant select on table workspace_files to authenticated, anon;
 ```
 
 **No client write policies.** Writes go through the service role only. Rationale: `status` is approval-controlled — `kept` means the file survived the run-end Review Files approval (a gated sensitive action, proposed architecture §7a). A client-side `UPDATE ... SET status = 'kept'` would bypass that gate entirely; a client-side delete would erase the review trail. Same grant-level revoke as `work_tasks` (`42501` on any client write).
 
 Ownership rules are unchanged otherwise: the row is owned by the user; `private` is inherited from the writer's privacy context; the storage bucket keeps its own per-user policy (`foldername[1] = auth.uid()`).
 
-Storage policies mirror `attachments` (`0002:81-89`): `auth.uid()::text = (storage.foldername(name))[1]`, so object paths are user-prefixed and enforce isolation even if a row were miswritten. Group-member cross-reads (non-private files) are resolved Phase 5 by a **definer-signed read path**, not by loosening bucket RLS (open question Q9).
+Storage policies mirror `attachments` (`0002:81-89`): `auth.uid()::text = (storage.foldername(name))[1]`, so object paths are user-prefixed and enforce isolation even if a row were miswritten. **The bucket carries exactly one policy — a per-user SELECT** (`workspace_read_own`): there is deliberately no client INSERT/UPDATE/DELETE policy, so a client can neither forge a workspace object nor destroy one. Cross-member visibility of a **non-private** file is decided by the **service** from the row's `private` flag (Q9 option A) and served through a signed read path — the bucket RLS is never loosened.
 
 ### Ownership & permission rules
 
 - Objects are written only by `tool_exec` with a server-derived prefix; `ws_write` cannot address another user's path (path built from run context, spec §2).
 - `status` moves: `temp → pending_review → kept | discarded`. `kept` moves the object to the artifacts prefix — a gated sensitive action (approval, §6 of proposed architecture).
-- Purge: `expires_at < now()` and `status in ('temp','pending_review')` → delete object + row (cron already exists as a pattern: `functions.ts:49,291,336,403`).
+- Purge: `expires_at < now()` and `status in ('temp','pending_review')` → the **row is marked `discarded` first, the object is removed second** (row first, object second), so a crash between the two never leaves a visible row pointing at a missing object. The sweep is the **existing** approval cron (`lib/agent/batch-sweep.ts`) — no second scheduler.
 
 ## 4. Changed tables
 
