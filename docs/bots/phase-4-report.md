@@ -148,7 +148,7 @@ The e2e was **mutation-checked**: breaking the unattended booking in `supervisor
 ✔ the history shows the chain and the not_executed items — runs=1 task=32f64e74-… notExecuted=1
 ```
 
-The model was the registry default (`google:gemini-3.6-flash`) with the real provider key from `apps/api/.env.local`. The check creates its own Bot, thread, routine, task and run, and **cleans up every row it created** (including the LangGraph checkpoints).
+The model was the registry's **default chain** (the default id `google:gemini-3.6-flash`, with the fast model for the plan node) and the real provider key from `apps/api/.env.local` — no model was mocked. The check creates its own Bot, thread, routine, task and run, and **cleans up every row it created** (including the LangGraph checkpoints).
 
 **Also live-verified in Phase 4:** the six starter skills committed to the real vault and indexed; a second seed run changed nothing; the six attached to the two specialist Bots; the capability cards read from the real database.
 
