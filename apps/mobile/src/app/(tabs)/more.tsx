@@ -9,6 +9,7 @@ import {
 import { Spinner } from 'heroui-native';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import type { LucideIcon } from 'lucide-react-native';
 import {
   Activity,
   BookMarked,
@@ -21,17 +22,29 @@ import {
   LayoutDashboard,
   ListTodo,
   LogOut,
+  ShieldCheck,
   Sun,
   Users,
 } from 'lucide-react-native';
 import { SymbolIcon } from '@/components/symbol-icon';
 
 import { AppHeader, useHeaderInset } from '@/components/app-header';
+import { ApprovalsBadge } from '@/components/approvals-badge';
 import { GroupedCard, HairlineDivider, RoundButton, SectionLabel } from '@/components/design-system';
 import { colors, radius, shadow, space } from '@/theme';
 import { apiFetchDebug, ApiRequestError } from '@/lib/api';
 import { useSession } from '@/lib/session';
 import { supabase } from '@/lib/supabase';
+
+/** One row of the More hub. */
+type NavItem = {
+  title: string;
+  subtitle: string;
+  icon: LucideIcon;
+  route: string;
+  /** An optional trailing badge — the approvals count (Phase 6A, step 5). */
+  badge?: React.ReactNode;
+};
 
 export default function MoreScreen() {
   const router = useRouter();
@@ -84,7 +97,7 @@ export default function MoreScreen() {
   const email = session?.user.email ?? session?.user.id ?? '';
   const initial = email.slice(0, 2).toUpperCase() || 'FL';
 
-  const NAV_GROUPS = [
+  const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     {
       title: 'Productivity',
       items: [
@@ -105,6 +118,18 @@ export default function MoreScreen() {
           subtitle: 'Month, week and agenda — with recurrence',
           icon: CalendarDays,
           route: '/calendar',
+        },
+      ],
+    },
+    {
+      title: 'Bot work',
+      items: [
+        {
+          title: 'Approvals',
+          subtitle: 'What your Bots want to do — waiting for you',
+          icon: ShieldCheck,
+          route: '/approvals',
+          badge: <ApprovalsBadge />,
         },
       ],
     },
@@ -221,7 +246,11 @@ export default function MoreScreen() {
                           {item.subtitle}
                         </Text>
                       </View>
-                      <SymbolIcon icon={ChevronRight} size={16} color={colors.textTertiary} strokeWidth={1.75} />
+                      {item.badge ? (
+                        item.badge
+                      ) : (
+                        <SymbolIcon icon={ChevronRight} size={16} color={colors.textTertiary} strokeWidth={1.75} />
+                      )}
                     </Pressable>
                   </React.Fragment>
                 );

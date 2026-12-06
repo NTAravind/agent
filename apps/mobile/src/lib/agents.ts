@@ -140,17 +140,6 @@ export async function fetchRun(id: string): Promise<RunDetail> {
   return await authedFetch<RunDetail>(`/api/runs/${id}`);
 }
 
-/** Records an approve/deny decision; the run resumes via Inngest. */
-export async function decideApproval(
-  id: string,
-  decision: 'approve' | 'deny',
-): Promise<void> {
-  await authedFetch<{ ok: boolean }>(`/api/approvals/${id}`, {
-    method: 'POST',
-    body: JSON.stringify({ decision }),
-  });
-}
-
 /**
  * Pauses a run: the API flips the status row and the graph stops at its next
  * step boundary. Supervisor children pause with their parent.

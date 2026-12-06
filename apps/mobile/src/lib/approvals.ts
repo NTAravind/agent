@@ -33,9 +33,46 @@ export async function fetchApprovalBatch(batchId: string): Promise<ApprovalBatch
 export async function decideApprovalBatch(
   batchId: string,
   request: ApprovalBatchDecisionRequest,
-): Promise<void> {
-  await authedFetch<{ ok: boolean }>(`/api/approvals/batch/${batchId}`, {
+): Promise<ApprovalBatchDecisionOutcome> {
+  return await authedFetch<ApprovalBatchDecisionOutcome>(
+    `/api/approvals/batch/${batchId}`,
+    {
+      method: 'POST',
+      body: JSON.stringify(request),
+    },
+  );
+}
+
+/**
+ * The server's answer to a batch decision.
+ *
+ * The statuses matter: an item that had passed its TTL comes back as
+ * `expired`, and the screen says so instead of pretending it was approved.
+ */
+export type ApprovalBatchDecisionOutcome = {
+  ok: boolean;
+  batch: {
+    id: string;
+    decided: boolean;
+    wrote: number;
+    items: { id: string; status: string }[];
+  };
+};
+
+/**
+ * Decides one approval that belongs to no batch.
+ *
+ * The **existing** route decides it: `POST /api/approvals/:id` with
+ * `{ decision: "approve" | "deny" }`. The server's answer carries the status
+ * it really stored — an approval that had expired comes back as `expired`,
+ * and the screen says "nothing was sent".
+ */
+export async function decideSingleApproval(
+  approvalId: string,
+  decision: 'approve' | 'deny',
+): Promise<{ ok: boolean; status: string }> {
+  return await authedFetch<{ ok: boolean; status: string }>(`/api/approvals/${approvalId}`, {
     method: 'POST',
-    body: JSON.stringify(request),
+    body: JSON.stringify({ decision }),
   });
 }

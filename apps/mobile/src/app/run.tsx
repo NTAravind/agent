@@ -3,14 +3,15 @@ import { Spinner } from 'heroui-native';
 import { Alert as RNAlert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, ShieldCheck, Wrench, XCircle } from 'lucide-react-native';
+import { Check, CheckCircle2, ChevronLeft, ChevronRight, ShieldCheck, Wrench, XCircle } from 'lucide-react-native';
 import { SymbolIcon } from '@/components/symbol-icon';
-import { DEFAULT_AGENT_AVATAR, type Approval, type RunEvent } from '@agent/shared';
+import { DEFAULT_AGENT_AVATAR, type RunEvent } from '@agent/shared';
 
 import { AppHeader, useHeaderInset } from '@/components/app-header';
 import { useErrorDialog } from '@/components/error-dialog-provider';
 import { AgentAvatar } from '@/components/agent-avatar';
 import { ApprovalBatchCard } from '@/components/approval-batch-card';
+import { ApprovalCard } from '@/components/approval-card';
 import {
   GroupedCard,
   HairlineDivider,
@@ -21,9 +22,10 @@ import {
 } from '@/components/design-system';
 import { MarkdownText } from '@/components/markdown-text';
 import { colors, radius, shadow, space } from '@/theme';
-import { cancelRun, decideApproval, fetchRun, pauseRun, resumeRun, type RunDetail } from '@/lib/agents';
+import { cancelRun, fetchRun, pauseRun, resumeRun, type RunDetail } from '@/lib/agents';
 import {
   decideApprovalBatch,
+  decideSingleApproval,
   fetchApprovalBatch,
   type ApprovalBatchDecisionRequest,
   type ApprovalBatchView,
@@ -132,9 +134,9 @@ export default function RunScreen() {
       : '';
 
   const handleDecision = useCallback(
-    async (approval: Approval, decision: 'approve' | 'deny') => {
+    async (approvalId: string, decision: 'approve' | 'deny') => {
       try {
-        await decideApproval(approval.id, decision);
+        await decideSingleApproval(approvalId, decision);
         await load();
       } catch (err) {
         showError(err, { title: 'Could not update approval' });
@@ -346,46 +348,16 @@ export default function RunScreen() {
           />
         ))}
 
-        {/* Pending Approvals — outside a batch */}
+        {/* Pending Approvals — outside a batch (the shared approval card) */}
         {singleApprovals.map((approval) => (
-          <View
+          <ApprovalCard
             key={approval.id}
-            style={{
-              backgroundColor: colors.surface,
-              borderRadius: radius.card,
-              padding: space.lg,
-              gap: space.md,
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm }}>
-              <SymbolIcon icon={AlertTriangle} size={18} color={colors.danger} />
-              <Text style={{ fontSize: 15, fontWeight: '600', color: colors.textPrimary }}>
-                Approval required
-              </Text>
-            </View>
-            <Text style={{ fontSize: 15, lineHeight: 20, color: colors.textPrimary }}>
-              {`${detail?.agent?.name ?? (isGroupRun ? 'A group member' : 'The agent')} wants to execute "${approval.tool_name ?? 'a sensitive tool'}".`}
-            </Text>
-            {typeof approval.args === 'object' && approval.args !== null ? (
-              <View style={{ backgroundColor: colors.surfaceRaised, borderRadius: radius.tile, padding: space.md }}>
-                <Text style={{ fontFamily: 'monospace', fontSize: 12, color: colors.textPrimary, lineHeight: 18 }}>
-                  {JSON.stringify(approval.args, null, 2)}
-                </Text>
-              </View>
-            ) : null}
-            <View style={{ flexDirection: 'row', gap: space.sm, paddingTop: space.xs }}>
-              <PillButton
-                label="Approve"
-                onPress={() => void handleDecision(approval, 'approve')}
-                variant="primary"
-              />
-              <PillButton
-                label="Deny"
-                onPress={() => void handleDecision(approval, 'deny')}
-                variant="secondary"
-              />
-            </View>
-          </View>
+            approvalId={approval.id}
+            tool={approval.tool_name}
+            args={approval.args}
+            agentName={detail?.agent?.name ?? (isGroupRun ? 'A group member' : 'The agent')}
+            onDecide={(id, decision) => void handleDecision(id, decision)}
+          />
         ))}
 
         {/* Live Timeline Section */}
