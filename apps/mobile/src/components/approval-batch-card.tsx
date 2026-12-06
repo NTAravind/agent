@@ -5,7 +5,10 @@ import { SymbolIcon } from '@/components/symbol-icon';
 import { InlineError, PillButton } from '@/components/design-system';
 import {
   approveAllScope,
+  formatFileSize,
+  isFileBatch,
   overridableFlagOf,
+  workspaceFileOf,
   type ApprovalBatchDecisionRequest,
   type ApprovalBatchFlagReason,
   type ApprovalBatchItem,
@@ -57,6 +60,18 @@ function itemLabel(item: ApprovalBatchItem): string {
   return `${item.tool} to ${item.targets.join(', ')}`;
 }
 
+/**
+ * The title of one item.
+ *
+ * The Review Files items (Phase 5A, step 4) are files, not actions: the
+ * card says what they are instead of showing the server's tool name.
+ */
+function itemTitle(item: ApprovalBatchItem): string {
+  const file = workspaceFileOf(item);
+  if (file) return 'Keep this file';
+  return item.tool;
+}
+
 export function ApprovalBatchCard({
   batch,
   error,
@@ -101,6 +116,8 @@ export function ApprovalBatchCard({
   const scope = approveAllScope(batch);
   const pendingItems = batch.items.filter((item) => item.status === 'pending');
   const nothingLeft = pendingItems.length === 0;
+  // A Review Files batch speaks of files, not of actions (Phase 5A, step 4).
+  const files = isFileBatch(batch);
 
   const decideOne = (item: ApprovalBatchItem, decision: 'approve' | 'deny') => {
     onDecide({ decisions: [{ id: item.id, decision }] });
@@ -119,7 +136,11 @@ export function ApprovalBatchCard({
         <SymbolIcon icon={AlertTriangle} size={18} color={colors.danger} strokeWidth={1.75} />
         <Text style={styles.headerTitle}>Approval required</Text>
         <Text style={styles.headerCount}>
-          {pendingItems.length === 1 ? '1 action' : `${pendingItems.length} actions`}
+          {pendingItems.length === 1
+            ? files
+              ? '1 file'
+              : '1 action'
+            : `${pendingItems.length} ${files ? 'files' : 'actions'}`}
         </Text>
       </View>
 
@@ -131,52 +152,74 @@ export function ApprovalBatchCard({
         </Text>
       ) : (
         <>
-          {batch.items.map((item) => (
-            <View key={item.id} style={styles.item}>
-              <View style={styles.itemHeader}>
-                <Text style={styles.itemTool}>{item.tool}</Text>
-                {item.targets.length > 0 ? (
-                  <Text style={styles.itemTargets} numberOfLines={2}>
-                    {item.targets.join(', ')}
+          {batch.items.map((item) => {
+            const file = workspaceFileOf(item);
+            return (
+              <View key={item.id} style={styles.item}>
+                <View style={styles.itemHeader}>
+                  <Text style={styles.itemTool}>{itemTitle(item)}</Text>
+                  {item.targets.length > 0 ? (
+                    <Text style={styles.itemTargets} numberOfLines={2}>
+                      {item.targets.join(', ')}
+                    </Text>
+                  ) : null}
+                </View>
+
+                {/* A file the agent wrote: the path, the size, what it is for.
+                    The author is the rationale the server wrote ("Written by
+                    …"), rendered below like every other item. */}
+                {file ? (
+                  <View style={styles.fileInfo}>
+                    <Text style={styles.filePath} numberOfLines={2}>
+                      {file.path}
+                    </Text>
+                    <Text style={styles.fileMeta}>
+                      {[formatFileSize(file.size), file.mime].filter(Boolean).join(' · ')}
+                    </Text>
+                    {file.description ? (
+                      <Text style={styles.fileDescription} numberOfLines={3}>
+                        {file.description}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {item.rationale ? (
+                  <Text style={styles.itemRationale} numberOfLines={3}>
+                    {item.rationale}
                   </Text>
                 ) : null}
+
+                {overridableFlagOf(item) ? (
+                  <View style={styles.flagRow}>
+                    <SymbolIcon icon={ShieldAlert} size={13} color={colors.danger} strokeWidth={1.75} />
+                    <Text style={styles.flagText}>{FLAG_LABEL[overridableFlagOf(item)!]}</Text>
+                  </View>
+                ) : null}
+
+                {item.status === 'pending' ? (
+                  <View style={styles.itemActions}>
+                    <PillButton
+                      label="Approve"
+                      onPress={() => decideOne(item, 'approve')}
+                      variant="primary"
+                      disabled={busy}
+                      accessibilityLabel={`Approve ${itemLabel(item)}`}
+                    />
+                    <PillButton
+                      label="Deny"
+                      onPress={() => decideOne(item, 'deny')}
+                      variant="secondary"
+                      disabled={busy}
+                      accessibilityLabel={`Deny ${itemLabel(item)}`}
+                    />
+                  </View>
+                ) : (
+                  <Text style={styles.itemStatus}>{STATUS_LABEL[item.status]}</Text>
+                )}
               </View>
-
-              {item.rationale ? (
-                <Text style={styles.itemRationale} numberOfLines={3}>
-                  {item.rationale}
-                </Text>
-              ) : null}
-
-              {overridableFlagOf(item) ? (
-                <View style={styles.flagRow}>
-                  <SymbolIcon icon={ShieldAlert} size={13} color={colors.danger} strokeWidth={1.75} />
-                  <Text style={styles.flagText}>{FLAG_LABEL[overridableFlagOf(item)!]}</Text>
-                </View>
-              ) : null}
-
-              {item.status === 'pending' ? (
-                <View style={styles.itemActions}>
-                  <PillButton
-                    label="Approve"
-                    onPress={() => decideOne(item, 'approve')}
-                    variant="primary"
-                    disabled={busy}
-                    accessibilityLabel={`Approve ${itemLabel(item)}`}
-                  />
-                  <PillButton
-                    label="Deny"
-                    onPress={() => decideOne(item, 'deny')}
-                    variant="secondary"
-                    disabled={busy}
-                    accessibilityLabel={`Deny ${itemLabel(item)}`}
-                  />
-                </View>
-              ) : (
-                <Text style={styles.itemStatus}>{STATUS_LABEL[item.status]}</Text>
-              )}
-            </View>
-          ))}
+            );
+          })}
 
           {/* Approve all — one request, confirmed with what it means. */}
           {scope.count > 0 ? (
@@ -184,9 +227,11 @@ export function ApprovalBatchCard({
               {confirmingAll ? (
                 <View style={styles.confirmBlock}>
                   <Text style={styles.confirmText}>
-                    {scope.count === 1
-                      ? `Approve 1 action to ${scope.distinctTargets} recipient${scope.distinctTargets === 1 ? '' : 's'}?`
-                      : `Approve ${scope.count} actions to ${scope.distinctTargets} recipient${scope.distinctTargets === 1 ? '' : 's'}?`}
+                    {files
+                      ? `Approve ${scope.count} file${scope.count === 1 ? '' : 's'}?`
+                      : scope.count === 1
+                        ? `Approve 1 action to ${scope.distinctTargets} recipient${scope.distinctTargets === 1 ? '' : 's'}?`
+                        : `Approve ${scope.count} actions to ${scope.distinctTargets} recipient${scope.distinctTargets === 1 ? '' : 's'}?`}
                   </Text>
                   {scope.recipients.length > 0 ? (
                     <Text style={styles.confirmRecipients} numberOfLines={3}>
@@ -216,7 +261,7 @@ export function ApprovalBatchCard({
                   onPress={() => onRequestConfirmAll?.()}
                   variant="primary"
                   disabled={busy}
-                  accessibilityLabel="Approve all actions"
+                  accessibilityLabel={files ? 'Approve all files' : 'Approve all actions'}
                 />
               )}
             </View>
@@ -308,6 +353,26 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 19,
     color: colors.textPrimary,
+  },
+  fileInfo: {
+    gap: 2,
+  },
+  filePath: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '500',
+    color: colors.textPrimary,
+  },
+  fileMeta: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.textTertiary,
+    fontVariant: ['tabular-nums'],
+  },
+  fileDescription: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.textSecondary,
   },
   itemRationale: {
     fontSize: 13,

@@ -33,6 +33,70 @@ export type ApprovalBatchFlagReason = Extract<
 /** The status of one batch item, as the server computed it (TTL included). */
 export type ApprovalBatchItemStatus = 'pending' | 'approved' | 'denied' | 'expired';
 
+/**
+ * The tool of the **Review Files** decision (Phase 5A, step 4).
+ *
+ * The server raises it as the batch's item when a run wrote files: the user
+ * keeps or discards each one. It is a server-only tool — the model may
+ * never call it.
+ */
+export const WORKSPACE_KEEP_TOOL = 'workspace_keep_file';
+
+/** The args of a keep call — the exact fields the server stored. */
+export type WorkspaceKeepArgs = {
+  path: string;
+  size: number;
+  mime: string;
+  description: string;
+  content_hash: string;
+};
+
+/**
+ * The file a keep item is about — null when the item is not a keep.
+ *
+ * The args are the server's, read as they are: the card never re-derives a
+ * path or a size from model text.
+ */
+export function workspaceFileOf(item: ApprovalBatchItem): WorkspaceKeepArgs | null {
+  if (item.tool !== WORKSPACE_KEEP_TOOL) return null;
+  const args = item.args;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  const record = args as Record<string, unknown>;
+  if (typeof record.path !== 'string' || record.path.length === 0) return null;
+  if (typeof record.size !== 'number' || !Number.isFinite(record.size)) return null;
+  return {
+    path: record.path,
+    size: record.size,
+    mime: typeof record.mime === 'string' ? record.mime : '',
+    description: typeof record.description === 'string' ? record.description : '',
+    content_hash: typeof record.content_hash === 'string' ? record.content_hash : '',
+  };
+}
+
+/**
+ * A file size in the user's words — bytes, then KB, then MB.
+ *
+ * The card shows what the file weighs, so the user can decide whether it is
+ * worth keeping.
+ */
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * True when the batch is a **Review Files** batch (Phase 5A, step 4): every
+ * item is a file the agent wrote.
+ *
+ * The card then speaks of files, not of actions — and never says "0
+ * recipients" for a file, which has no recipient at all.
+ */
+export function isFileBatch(batch: ApprovalBatchView): boolean {
+  return batch.items.length > 0 && batch.items.every((item) => item.tool === WORKSPACE_KEEP_TOOL);
+}
+
 /** One item on the card — the exact stored args, never a re-derivation. */
 export type ApprovalBatchItem = {
   id: string;

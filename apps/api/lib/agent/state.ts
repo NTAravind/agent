@@ -151,6 +151,20 @@ export const AgentState = Annotation.Root({
     default: () => null,
   }),
 
+  /**
+   * True while the run is in its **Review Files** round (Phase 5A, step 4).
+   *
+   * The review round runs after the final answer: the files the run wrote
+   * are offered to the user, and the approved keeps go through the same
+   * `tool_gate → tool_exec` round as every other call. The flag tells the
+   * gate's and the executor's routing that this round is the last one — the
+   * run ends after it instead of starting another model turn.
+   */
+  reviewPhase: Annotation<boolean>({
+    reducer: (_prev, next) => next ?? _prev ?? false,
+    default: () => false,
+  }),
+
   /** The observe node's decision for what happens next. */
   nextAction: Annotation<ObserveAction | null>({
     reducer: (_prev, next) => next ?? _prev,

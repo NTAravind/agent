@@ -413,7 +413,14 @@ describe("the supervisor graph's approval wiring", () => {
       ),
     );
     assert.ok(graph.includes('state.pendingCalls.length > 0 ? "tool_gate" : "merge"'));
-    assert.ok(graph.includes('.addEdge("merge", END)'));
+    // The merge is followed by the Review Files round (Phase 5A, step 4):
+    // the files the tree wrote are offered to the user before the run ends.
+    assert.ok(graph.includes('.addEdge("merge", "review_files")'));
+    assert.ok(
+      graph.includes(
+        '.addConditionalEdges("review_files", (state: SupervisorStateType) =>',
+      ),
+    );
   });
 
   it("runs the tested step, with one interrupt call site for the whole batch", () => {

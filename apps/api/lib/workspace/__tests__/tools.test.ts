@@ -3,8 +3,10 @@ import { afterEach, describe, it } from "node:test";
 
 import { declarationTools } from "@/lib/agent/graph";
 import { buildCapabilityCard, childBuiltinTools } from "@/lib/agent/capability";
-import { WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
+import { declarations } from "@/lib/agent/tools";
+import { WORKSPACE_KEEP_TOOL, WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
 import { workspaceEnabled } from "@/lib/workspace/config";
+import { needsApproval } from "@/lib/approvals";
 
 /**
  * The workspace tools in the offered set (Phase 5A, step 2).
@@ -72,5 +74,36 @@ describe("the workspace tools", () => {
       skills: [],
     });
     assert.ok(card.tools.includes("ws_write"));
+  });
+});
+
+describe("the keep tool (the Review Files decision)", () => {
+  it("is declared — the gate and the ceiling know it", () => {
+    assert.ok(WORKSPACE_KEEP_TOOL in declarations);
+  });
+
+  it("is never offered to a model", () => {
+    process.env.WORKSPACE_BACKEND = "supabase";
+    const tools = declarationTools();
+    assert.ok(!(WORKSPACE_KEEP_TOOL in tools));
+    assert.ok(!childBuiltinTools().includes(WORKSPACE_KEEP_TOOL));
+  });
+
+  it("never appears on a capability card", () => {
+    process.env.WORKSPACE_BACKEND = "supabase";
+    const card = buildCapabilityCard({
+      agentId: "agent-1",
+      name: "Writer",
+      role: null,
+      skills: [],
+    });
+    assert.ok(!card.tools.includes(WORKSPACE_KEEP_TOOL));
+  });
+
+  it("is a sensitive tool: keeping a file always needs a decision", () => {
+    assert.equal(
+      needsApproval(WORKSPACE_KEEP_TOOL, { path: "a.md" }, null),
+      true,
+    );
   });
 });

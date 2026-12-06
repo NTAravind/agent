@@ -50,11 +50,11 @@ import {
   type RootOutcome,
 } from "@/lib/agent/delegation-outcome";
 import { primeMobileModel } from "@/lib/models/catalog";
-import { notifyBatchApproval } from "@/lib/agent/notifications";
+import { notifyBatchApproval, notifyReviewFiles } from "@/lib/agent/notifications";
 import { loadMcpToolsForRun, type McpToolRuntime } from "@/lib/mcp/tools-loader";
 import { loadSpecialistPool, type SpecialistPool } from "@/lib/agent/roster";
 import { declarations, type ToolCallInfo } from "@/lib/agent/tools";
-import { briefCeiling, CHILD_FORBIDDEN_TOOLS } from "@/lib/policy/tools";
+import { briefCeiling, CHILD_FORBIDDEN_TOOLS, SERVER_ONLY_TOOLS } from "@/lib/policy/tools";
 import { DELEGATION_CAPS } from "@/lib/policy/caps";
 import {
   RunCancelledError,
@@ -98,8 +98,11 @@ import { manifestFromRunResult, checkWorkspaceManifest } from "@/lib/workspace/m
 import {
   manifestForRun,
   resolveWorkspaceContext,
+  workspaceFileSummaries,
   type WorkspaceContext,
+  type WorkspaceFileSummary,
 } from "@/lib/workspace/service";
+import { runReviewFiles } from "@/lib/workspace/review";
 
 /**
  * Supervisor graph (Phase 3A): delegate → fan_out → verify → merge.
@@ -221,6 +224,18 @@ const SupervisorGraphState = Annotation.Root({
   pendingCalls: Annotation<ToolCallInfo[]>({
     reducer: (_prev, next) => next ?? _prev,
     default: () => [],
+  }),
+  /**
+   * True while the lead is in its **Review Files** round (Phase 5A, step 4).
+   *
+   * The round runs after the merge: the files the whole tree wrote are
+   * offered to the user, and the approved keeps go through the same
+   * `tool_gate → tool_exec` round as every other call. The flag tells the
+   * routing that this round is the last one — the run ends after it.
+   */
+  reviewPhase: Annotation<boolean>({
+    reducer: (_prev, next) => next ?? _prev ?? false,
+    default: () => false,
   }),
   /** The lead's executed tool calls (the same transcript channel). */
   toolLog: Annotation<string[]>({
@@ -883,8 +898,11 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
       parentTaskId: null,
       rootTaskId: null,
       // The lead may use every declared tool — that is the ceiling the
-      // children are cut from.
-      parentCeiling: Object.keys(declarations),
+      // children are cut from. The **server-only** tools are left out: a
+      // model may never call them, so a brief must never name them.
+      parentCeiling: Object.keys(declarations).filter(
+        (name) => !SERVER_ONLY_TOOLS.includes(name),
+      ),
       availableMemoryRefs,
     });
 
@@ -1308,6 +1326,44 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     return { result: text, finalModel: modelId, outcome };
   };
 
+  /**
+   * The **Review Files** round (Phase 5A, step 4).
+   *
+   * The delegation is done; the files the tree wrote are offered to the user
+   * on one card. The approved keeps become the pending calls of the **same**
+   * tool round the lead already has — the keep runs through the real gate
+   * and executor, with the Phase 2 digest binding and the consume-after-exec
+   * rule. The denied and the expired files are discarded here.
+   *
+   * An unattended run (a routine) never parks: its files stay
+   * `pending_review` and are listed in the run result.
+   */
+  const reviewFilesNode = async (
+    state: SupervisorStateType,
+  ): Promise<Partial<SupervisorStateType>> => {
+    await nodeEvent("review_files", "node_start");
+    const review = await runReviewFiles({
+      runId,
+      userId,
+      deps: {
+        // A routine-fired run has nobody to ask: it never parks.
+        ...(deps.unattended ? { unattended: true } : {}),
+        notify: notifyReviewFiles,
+      },
+    });
+    await nodeEvent("review_files", "node_end", {
+      files: review.pending.length + review.kept.length + review.discarded.length,
+      ...(review.kept.length > 0 ? { kept: review.kept.length } : {}),
+      ...(review.discarded.length > 0 ? { discarded: review.discarded.length } : {}),
+      ...(review.pending.length > 0 ? { pending: review.pending.length } : {}),
+    });
+    return {
+      pendingCalls: review.pendingCalls,
+      // The review round is the last one: the routing ends the run after it.
+      reviewPhase: review.pendingCalls.length > 0,
+    };
+  };
+
   return new StateGraph(SupervisorGraphState)
     .addNode("delegate", withPause("delegate", delegateNode))
     .addNode("fan_out", withPause("fan_out", fanOutNode))
@@ -1316,6 +1372,7 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
     .addNode("tool_gate", withPause("tool_gate", toolGateNode))
     .addNode("tool_exec", withPause("tool_exec", toolExecNode))
     .addNode("merge", withPause("merge", mergeNode))
+    .addNode("review_files", withPause("review_files", reviewFilesNode))
     .addEdge(START, "delegate")
     .addEdge("delegate", "fan_out")
     .addEdge("fan_out", "verify")
@@ -1326,11 +1383,23 @@ function buildSupervisorGraph(deps: SupervisorDeps) {
       state.pendingCalls.length > 0 ? "tool_gate" : "merge",
     )
     .addConditionalEdges("tool_gate", (state: SupervisorStateType) =>
-      state.pendingCalls.length > 0 ? "tool_exec" : "merge",
+      state.pendingCalls.length > 0
+        ? "tool_exec"
+        : state.reviewPhase
+          ? END
+          : "merge",
     )
-    // tool_exec always empties pendingCalls — the round is done, merge next.
-    .addEdge("tool_exec", "merge")
-    .addEdge("merge", END);
+    // tool_exec always empties pendingCalls — the round is done, merge next
+    // (or the run ends, when this was the review round).
+    .addConditionalEdges("tool_exec", (state: SupervisorStateType) =>
+      state.reviewPhase ? END : "merge",
+    )
+    // The answer is merged first; the files the tree wrote are reviewed after
+    // it (Phase 5A, step 4).
+    .addEdge("merge", "review_files")
+    .addConditionalEdges("review_files", (state: SupervisorStateType) =>
+      state.pendingCalls.length > 0 ? "tool_gate" : END,
+    );
 }
 
 /**
@@ -1521,15 +1590,28 @@ async function runSupervisorInternal(
  * always, plus an unattended round's proposals as `not_executed`
  * (follow-up step 1) — the durable place the user finds what was proposed
  * and deliberately not run (Q3 owns executing it later).
+ *
+ * The **workspace files** (Phase 5A, step 4) are the review outcome: what
+ * happened to each file the tree wrote.
  */
 export function runResultPayload(state: {
   result: string;
   notExecuted?: readonly ProposedAction[];
-}): { answer: string; not_executed?: ProposedAction[] } {
+  workspaceFiles?: readonly WorkspaceFileSummary[];
+}): {
+  answer: string;
+  not_executed?: ProposedAction[];
+  workspace_files?: WorkspaceFileSummary[];
+} {
   const notExecuted = state.notExecuted ?? [];
-  return notExecuted.length > 0
-    ? { answer: state.result, not_executed: notExecuted.map((proposal) => ({ ...proposal })) }
-    : { answer: state.result };
+  const files = state.workspaceFiles ?? [];
+  return {
+    answer: state.result,
+    ...(notExecuted.length > 0
+      ? { not_executed: notExecuted.map((proposal) => ({ ...proposal })) }
+      : {}),
+    ...(files.length > 0 ? { workspace_files: files.map((file) => ({ ...file })) } : {}),
+  };
 }
 
 /**
@@ -1543,13 +1625,22 @@ async function completeSupervisorRun(
   usage: UsageSink,
 ): Promise<{ status: string; result?: string }> {
   if (finalState.result) {
+    // The **review outcome** (Phase 5A, step 4): what happened to each file
+    // of the tree's workspace. Best-effort, like the manifest.
+    const workspaceFiles = await workspaceFileSummaries(runId).catch(() => []);
     // The answer is stored on the run row first; the visible transcript row
     // is written by the caller's retryable `persist-run-transcript` step.
     // The write is strict — without the answer on the run row the
     // transcript step would have nothing to publish.
     await updateRunStrict(runId, {
       status: "succeeded",
-      result: runResultPayload(finalState),
+      result: runResultPayload({
+        result: finalState.result,
+        ...(finalState.notExecuted.length > 0
+          ? { notExecuted: finalState.notExecuted }
+          : {}),
+        ...(workspaceFiles.length > 0 ? { workspaceFiles } : {}),
+      }),
       model: finalState.finalModel,
       tokens_used: usage.total(),
       finished_at: new Date().toISOString(),
@@ -1624,6 +1715,9 @@ async function resumeSupervisorRunInternal(input: {
     threadId: context?.thread_id ?? null,
     preferredModel,
     usage,
+    // A routine-fired run is unattended: it never parks — not on the action
+    // batch, and not on the Review Files card (Phase 5A, step 4).
+    unattended: Boolean(context?.routine_id),
     ...leadPolicy,
   }).compile({ checkpointer });
 

@@ -54,6 +54,10 @@ export const SENSITIVE_TOOLS = new Set([
   "delete_task",
   "delete_event",
   "delete_routine",
+  // The Review Files decision (Phase 5A, step 4): keeping a file is the
+  // user's decision. The row the review batch raised is the approval — the
+  // gate resolves it by the exact arguments and the keep runs once.
+  "workspace_keep_file",
 ]);
 
 /** Tools that require approval ONLY when targeting user-created items. */

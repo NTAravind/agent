@@ -36,7 +36,9 @@ import {
 import { validateCanvasSpec } from "@agent/shared";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import {
+  workspaceKeepToolDeclaration,
   workspaceToolDeclarations,
+  executeWorkspaceKeep,
   executeWorkspaceList,
   executeWorkspaceRead,
   executeWorkspaceWrite,
@@ -67,6 +69,12 @@ export type ToolCallInfo = {
    * re-enters at `tool_exec` consumes the same row.
    */
   approvalId?: string;
+  /**
+   * True when the **server** raised this call (Phase 5A: the Review Files
+   * decision). A server-only tool is refused unless the call carries this
+   * mark — a model can never call one.
+   */
+  server?: boolean;
 };
 
 /**
@@ -76,12 +84,17 @@ export type ToolCallInfo = {
  * crash cannot create the same row twice. Tools that write by a natural key
  * (`write_note` is path-keyed, `delete_*` no-ops, `update_*` upserts) do not
  * need it, and external tools (MCP) are never de-duplicated this way.
+ *
+ * `workspace_keep_file` (Phase 5A) is creation-shaped: the keep **moves** an
+ * object (`.temp/` → `artifacts/`) and rewrites the row, so a retry after a
+ * crash must not keep it twice.
  */
 export const CREATION_SHAPED_TOOLS = new Set([
   "create_task",
   "create_event",
   "create_routine",
   "start_background_run",
+  "workspace_keep_file",
 ]);
 
 /** True for the internal tools that create a row. */
@@ -321,6 +334,10 @@ export const declarations = {
   // The workspace tools (Phase 5A). They are only offered when the workspace
   // is switched on (`WORKSPACE_BACKEND=supabase`) — see `declarationTools`.
   ...workspaceToolDeclarations,
+  // The server-only keep tool (Phase 5A): it is declared so the ceiling and
+  // the gate know it, but it is never offered to a model — see
+  // `SERVER_ONLY_TOOLS`.
+  workspace_keep_file: workspaceKeepToolDeclaration,
 } as const;
 
 export type ToolName = keyof typeof declarations;
@@ -916,6 +933,14 @@ export async function executeToolCall(
 
     case "ws_list": {
       return await executeWorkspaceList(context);
+    }
+
+    case "workspace_keep_file": {
+      // The server-only keep (Phase 5A): the Review Files decision. The
+      // gate only lets this call through when the server raised it and the
+      // user approved it.
+      const parsed = workspaceKeepToolDeclaration.inputSchema.parse(args);
+      return await executeWorkspaceKeep(parsed, context);
     }
 
     default:

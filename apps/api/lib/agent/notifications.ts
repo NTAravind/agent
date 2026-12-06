@@ -64,17 +64,54 @@ export async function notifyBatchApproval(input: {
   items: number;
   flagged?: number;
 }): Promise<void> {
+  await notifyBatch(input, {
+    title:
+      input.items === 1
+        ? "1 action needs your approval"
+        : `${input.items} actions need your approval`,
+    body:
+      input.flagged && input.flagged > 0
+        ? `The agent wants to run ${input.items} sensitive call${input.items === 1 ? "" : "s"}; ${input.flagged} more were flagged for review.`
+        : `The agent wants to run ${input.items} sensitive call${input.items === 1 ? "" : "s"}. They stay parked until you decide.`,
+  });
+}
+
+/**
+ * One push for the **Review Files** card (Phase 5A, step 4).
+ *
+ * The same shape as the action batch — one push for the whole batch, never
+ * one per file — with the words the user expects: the files are temporary
+ * until they are kept.
+ */
+export async function notifyReviewFiles(input: {
+  userId: string;
+  runId: string;
+  batchId: string;
+  /** How many files need a decision. */
+  items: number;
+}): Promise<void> {
+  await notifyBatch(input, {
+    title:
+      input.items === 1
+        ? "1 file needs your review"
+        : `${input.items} files need your review`,
+    body:
+      input.items === 1
+        ? "The agent wrote a file. Keep it or discard it — discarded files are deleted."
+        : `The agent wrote ${input.items} files. Keep them or discard them — discarded files are deleted.`,
+  });
+}
+
+/** The shared push of a decision batch. */
+async function notifyBatch(
+  input: { userId: string; runId: string; batchId: string },
+  message: { title: string; body: string },
+): Promise<void> {
   try {
     await sendPush(input.userId, [
       {
-        title:
-          input.items === 1
-            ? "1 action needs your approval"
-            : `${input.items} actions need your approval`,
-        body:
-          input.flagged && input.flagged > 0
-            ? `The agent wants to run ${input.items} sensitive call${input.items === 1 ? "" : "s"}; ${input.flagged} more were flagged for review.`
-            : `The agent wants to run ${input.items} sensitive call${input.items === 1 ? "" : "s"}. They stay parked until you decide.`,
+        title: message.title,
+        body: message.body,
         data: {
           type: "approval-batch",
           batchId: input.batchId,

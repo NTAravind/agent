@@ -101,19 +101,49 @@ export function partitionByCeiling<T extends { name: string }>(
 export const CHILD_FORBIDDEN_TOOLS: readonly string[] = ["start_background_run"];
 
 /**
+ * The tools the **server** may call but a model may never.
+ *
+ * `workspace_keep_file` is the Review Files decision (Phase 5A): the server
+ * raises it as an approval row and executes it on the parent's behalf once
+ * the user approved it. A model must never call it — keeping a file is the
+ * user's decision, and the model cannot make it.
+ *
+ * A server-only tool is:
+ *
+ * - **never offered** to a model (it is filtered out of the tool list), and
+ * - **refused by the gate** unless the call is marked as the server's own
+ *   (`call.server === true`) — a model that forces the call is refused, not
+ *   parked on an approval.
+ */
+export const SERVER_ONLY_TOOLS: readonly string[] = ["workspace_keep_file"];
+
+/** True when the tool is the server's own — a model may never call it. */
+export function isServerOnlyTool(name: string): boolean {
+  return SERVER_ONLY_TOOLS.includes(name);
+}
+
+/**
  * Splits the calls of one round into the permitted and the refused ones.
  *
- * Two server rules apply, in this order:
+ * Three server rules apply, in this order:
  *
- * 1. the **delegation ceiling** — a tool the parent never granted is
- *    refused (never executed, never parked on an approval);
- * 2. the **forbidden tools** — a tool this run may never call at all
- *    (a delegated child starting background work).
+ * 1. the **forbidden tools** — a tool this run may never call at all
+ *    (a delegated child starting background work);
+ * 2. the **server-only tools** — a tool only the server may call. A call
+ *    that is not marked as the server's own is refused, whatever the model
+ *    did;
+ * 3. the **delegation ceiling** — a tool the parent never granted is
+ *    refused (never executed, never parked on an approval).
  *
  * The reason travels with the refusal so the gate can log *why* a call was
  * turned down.
+ *
+ * A call the **server** raised (`server: true`) is not bound by the
+ * delegation ceiling: the ceiling bounds what a *model* may call, and this
+ * call is the server's own (the Review Files decision). The forbidden list
+ * still applies to it.
  */
-export function partitionByPolicy<T extends { name: string }>(
+export function partitionByPolicy<T extends { name: string; server?: boolean }>(
   calls: readonly T[],
   policy: {
     ceiling?: readonly string[] | null;
@@ -121,17 +151,22 @@ export function partitionByPolicy<T extends { name: string }>(
   },
 ): {
   permitted: T[];
-  refused: Array<{ call: T; reason: "ceiling" | "forbidden" }>;
+  refused: Array<{ call: T; reason: "ceiling" | "forbidden" | "server_only" }>;
 } {
   const forbidden = new Set(policy.forbidden ?? []);
   const permitted: T[] = [];
-  const refused: Array<{ call: T; reason: "ceiling" | "forbidden" }> = [];
+  const refused: Array<{ call: T; reason: "ceiling" | "forbidden" | "server_only" }> = [];
   for (const call of calls) {
     if (forbidden.has(call.name)) {
       refused.push({ call, reason: "forbidden" });
       continue;
     }
-    if (!ceilingAllows(policy.ceiling, call.name)) {
+    if (isServerOnlyTool(call.name) && call.server !== true) {
+      // The model tried to call a tool only the server may call.
+      refused.push({ call, reason: "server_only" });
+      continue;
+    }
+    if (call.server !== true && !ceilingAllows(policy.ceiling, call.name)) {
       refused.push({ call, reason: "ceiling" });
       continue;
     }

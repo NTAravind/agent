@@ -14,6 +14,7 @@ import {
   type BatchRowView,
 } from "@/lib/agent/approval-batch";
 import { makeToolNodes } from "@/lib/agent/graph";
+import { CREATION_SHAPED_TOOLS } from "@/lib/agent/tools";
 import type { McpToolRuntime } from "@/lib/mcp/tools-loader";
 import { runApproveActions, type ApproveActionsDeps } from "@/lib/agent/supervisor";
 
@@ -214,8 +215,14 @@ describe("the lead executes through the shared tool round (source)", () => {
       supervisor.includes('state.pendingCalls.length > 0 ? "tool_gate" : "merge"'),
       "a decided batch with approved items takes the gate; an empty round merges",
     );
-    assert.ok(supervisor.includes('state.pendingCalls.length > 0 ? "tool_exec" : "merge"'));
-    assert.ok(supervisor.includes('.addEdge("tool_exec", "merge")'));
+    assert.ok(
+      supervisor.includes("state.pendingCalls.length > 0\n        ? \"tool_exec\"\n        : state.reviewPhase"),
+      "the gate routes the review round to the executor and the run ends after it",
+    );
+    assert.ok(
+      supervisor.includes('state.reviewPhase ? END : "merge"'),
+      "the executor ends the run after the review round",
+    );
     assert.ok(supervisor.includes('.addEdge("verify", "approve_actions")'));
   });
 
@@ -546,5 +553,67 @@ describe("the shared executor (behavioral)", () => {
 
     assert.deepEqual(order, ["effect"], "no consume after a failed effect");
     assert.deepEqual(consumed, [], "the approval stays open for a retry");
+  });
+});
+
+// --- The Review Files keep runs through the same shared round ---------------
+
+const keepArgs = {
+  path: "report.md",
+  size: 12,
+  mime: "text/markdown",
+  description: "The report the user asked for",
+  content_hash: "abc123",
+};
+
+describe("the Review Files keep (Phase 5A, step 4)", () => {
+  it("runs the server's own keep through the shared gate, with its approval", async () => {
+    const approval: ApprovalRow = {
+      ...approvalRow({ id: "file-row", status: "approved", args: keepArgs }),
+      tool_name: "workspace_keep_file",
+    };
+    const fixture = gateFixture({ rows: [approval] });
+
+    const out = await fixture.nodes.toolGateNode({
+      pendingCalls: [
+        {
+          id: "call-1",
+          name: "workspace_keep_file",
+          args: keepArgs,
+          server: true,
+        },
+      ],
+      toolLog: [],
+    });
+
+    assert.equal(fixture.creates, 0, "the review row is the source of truth");
+    assert.equal(out.pendingCalls?.length, 1);
+    assert.equal(out.pendingCalls?.[0].approvalId, "file-row");
+    assert.deepEqual(out.pendingCalls?.[0].args, keepArgs, "the exact stored args");
+  });
+
+  it("refuses a model's own keep — only the server may keep a file", async () => {
+    const approval: ApprovalRow = {
+      ...approvalRow({ id: "file-row", status: "approved", args: keepArgs }),
+      tool_name: "workspace_keep_file",
+    };
+    const fixture = gateFixture({ rows: [approval] });
+
+    const out = await fixture.nodes.toolGateNode({
+      // No `server: true` — this is a model's call.
+      pendingCalls: [{ id: "call-1", name: "workspace_keep_file", args: keepArgs }],
+      toolLog: [],
+    });
+
+    assert.deepEqual(out.pendingCalls, []);
+    assert.equal(fixture.lookups, 0, "the policy runs before any approval lookup");
+    assert.ok(
+      fixture.events.some((event) => event.payload.message === "refused — server-only tool"),
+    );
+  });
+
+  it("de-duplicates the keep on the execution key K", () => {
+    // The keep moves an object: a retry after a crash must not keep it twice.
+    assert.ok(CREATION_SHAPED_TOOLS.has("workspace_keep_file"));
   });
 });

@@ -298,6 +298,13 @@ export type WorkspaceDeps = {
   store?: WorkspaceStore;
   storage?: WorkspaceStorage;
   now?: () => Date;
+  /**
+   * Resolves the workspace of a run (default: the run row).
+   *
+   * The real implementation reads the run and its task; the tests inject
+   * their own, so every rule is testable without a database.
+   */
+  context?: (runId: string) => Promise<WorkspaceContext | null>;
 };
 
 /** The workspace a run writes into — derived from the run, never the model. */
@@ -340,6 +347,7 @@ export async function resolveWorkspaceContext(
   runId: string,
   deps: WorkspaceDeps = {},
 ): Promise<WorkspaceContext | null> {
+  if (deps.context) return await deps.context(runId);
   const admin = supabaseAdmin();
   const { data: run } = await admin
     .from("agent_runs")
@@ -780,9 +788,75 @@ export async function listPendingReviewFiles(
     });
 }
 
+/**
+ * Marks files as waiting for a review decision (`temp` → `pending_review`).
+ *
+ * Only a temporary file may be marked: a kept or a discarded file is
+ * immutable, and a file that already waits is left alone — the call is
+ * idempotent, so a re-entered node marks the same files again and nothing
+ * changes. A file the workspace does not hold is skipped, never invented.
+ */
+export async function markFilesPendingReview(
+  context: WorkspaceContext,
+  paths: readonly string[],
+  deps: WorkspaceDeps = {},
+): Promise<string[]> {
+  const store = deps.store ?? supabaseWorkspaceStore;
+  const marked: string[] = [];
+  for (const path of paths) {
+    const relative = normalizeRelativePath(path);
+    const row = await findWorkspaceFile(context, relative, deps);
+    if (!row || row.status !== "temp") continue;
+    const updated = await store.update(row.id, { status: "pending_review" });
+    if (updated) marked.push(relative);
+  }
+  return marked;
+}
+
+/** One file of the workspace, as the run result lists it. */
+export type WorkspaceFileSummary = {
+  /** The relative path. */
+  path: string;
+  /** The size in bytes. */
+  size: number;
+  /** The media type. */
+  mime: string;
+  /** What the file is for. */
+  description: string;
+  /** Who wrote it. */
+  author: string;
+  /** `temp`, `pending_review`, `kept` or `discarded`. */
+  status: WorkspaceFileStatus;
+  /** Whether the file is the result the user asked for. */
+  deliverable: boolean;
+};
+
+/**
+ * The files of a run's workspace, as the run result lists them.
+ *
+ * The user finds here what happened to each file: the ones they kept, the
+ * ones they discarded, and — for an unattended run, which never parks — the
+ * ones still waiting for a review (they expire with the TTL).
+ */
+export async function workspaceFileSummaries(
+  runId: string,
+  deps: WorkspaceDeps = {},
+): Promise<WorkspaceFileSummary[]> {
+  const store = deps.store ?? supabaseWorkspaceStore;
+  const rows = await store.listByRun(runId, WORKSPACE_LIST_LIMIT);
+  return rows.map((row) => ({
+    path: relativeFromObjectPath(row.path) ?? lastSegment(row.path),
+    size: row.size,
+    mime: row.mime,
+    description: row.description ?? "",
+    author: row.created_by_agent ?? "",
+    status: row.status,
+    deliverable: row.deliverable,
+  }));
+}
+
 /** The result of a keep. */
 export type WorkspaceKeepResult = {
-  /** The relative path. */
   path: string;
   /** Where the file now lives. */
   objectPath: string;

@@ -72,10 +72,12 @@ function fakeWorld(options: {
     approvalId: string;
     decision: string;
   }> = [];
+  let purgedFiles = 0;
 
   const store: ApprovalBatchStore = {
     findRunBatch: async (runId) =>
       runId === RUN ? rows : [],
+    findRunBatches: async (runId) => (runId === RUN ? rows : []),
     insertBatch: async () => {
       throw new Error("the sweep never raises a batch");
     },
@@ -112,6 +114,11 @@ function fakeWorld(options: {
     }) => {
       resumes.push({ ...input });
     },
+    // The workspace purge (Phase 5A, step 4) — the same tick, the same cron.
+    purgeFiles: async () => {
+      purgedFiles += 1;
+      return { scanned: 0, discarded: 0, failed: 0 };
+    },
     now: new Date(),
   };
 
@@ -126,6 +133,9 @@ function fakeWorld(options: {
     expiredWrites,
     claims,
     resumes,
+    get purgedFiles() {
+      return purgedFiles;
+    },
   };
 }
 
@@ -276,5 +286,103 @@ describe("the batch expiry sweep", () => {
       skipped: 1,
       flagged: 0,
     });
+  });
+});
+
+describe("the sweep and the Review Files batch (Phase 5A, step 4)", () => {
+  /** A row of the review batch — its tool is the keep. */
+  function reviewRow(
+    status: BatchApprovalRow["status"],
+    options: { expiresAt?: string; index?: number } = {},
+  ): BatchApprovalRow {
+    const index = options.index ?? 0;
+    return {
+      id: `file-row-${index}`,
+      run_id: RUN,
+      batch_id: "77777777-7777-4777-8777-777777777777",
+      tool_name: "workspace_keep_file",
+      args: {
+        path: `report-${index}.md`,
+        size: 10,
+        mime: "text/markdown",
+        description: "The report",
+        content_hash: `hash-${index}`,
+      },
+      args_digest: `file-digest-${index}`,
+      reason: "Written by agent-1",
+      status,
+      expires_at: options.expiresAt ?? FUTURE,
+      created_at: new Date().toISOString(),
+      flagged: false,
+    };
+  }
+
+  it("leaves the run parked while the review batch waits for a human", async () => {
+    // The action batch is closed, the review batch is still open: the run
+    // waits for the file decision — it is never resumed early.
+    const world = fakeWorld({
+      rows: [row("approved", { index: 0 }), reviewRow("pending", { index: 0 })],
+    });
+
+    const result = await runApprovalSweep(world.deps);
+
+    assert.equal(result.skipped, 1);
+    assert.equal(result.resumed, 0);
+    assert.equal(world.claims.length, 0);
+    assert.equal(world.resumes.length, 0);
+  });
+
+  it("resumes the run once every batch of it is decided", async () => {
+    const world = fakeWorld({
+      rows: [
+        row("approved", { index: 0 }),
+        reviewRow("approved", { index: 0 }),
+        reviewRow("denied", { index: 1 }),
+      ],
+    });
+
+    const result = await runApprovalSweep(world.deps);
+
+    assert.equal(result.resumed, 1);
+    assert.equal(world.resumes.length, 1);
+  });
+
+  it("expires the review rows that nobody decided", async () => {
+    const world = fakeWorld({
+      rows: [
+        row("approved", { index: 0 }),
+        reviewRow("pending", { expiresAt: PAST, index: 0 }),
+      ],
+    });
+
+    const result = await runApprovalSweep(world.deps);
+
+    assert.equal(result.expired, 1);
+    assert.deepEqual(world.expiredWrites, [["file-row-0"]]);
+    assert.equal(result.resumed, 1);
+  });
+
+  it("purges the expired workspace files in the same tick", async () => {
+    const world = fakeWorld({
+      rows: [row("approved", { index: 0 })],
+    });
+
+    const result = await runApprovalSweep(world.deps);
+
+    assert.equal(world.purgedFiles, 1, "the same cron, the same tick");
+    assert.equal(result.purgedFiles, 0);
+  });
+
+  it("never lets a failed purge stop the approval sweep", async () => {
+    const world = fakeWorld({
+      rows: [row("pending", { expiresAt: PAST, index: 0 })],
+    });
+    world.deps.purgeFiles = async () => {
+      throw new Error("the storage is unhappy");
+    };
+
+    const result = await runApprovalSweep(world.deps);
+
+    assert.equal(result.resumed, 1, "the sweep carried on");
   });
 });

@@ -8,7 +8,10 @@ import { toolsForStep } from "@/lib/agent/graph";
 import {
   ceilingAllows,
   filterByCeiling,
+  isServerOnlyTool,
   partitionByCeiling,
+  partitionByPolicy,
+  SERVER_ONLY_TOOLS,
 } from "@/lib/policy/tools";
 
 /**
@@ -110,5 +113,44 @@ describe("the gate's ceiling check", () => {
       ["a", "c"],
     );
     assert.deepEqual(filterByCeiling(["a"], null), ["a"]);
+  });
+});
+
+describe("the server-only tools (Phase 5A, step 4)", () => {
+  it("knows the keep tool is the server's own", () => {
+    assert.ok(SERVER_ONLY_TOOLS.includes("workspace_keep_file"));
+    assert.equal(isServerOnlyTool("workspace_keep_file"), true);
+    assert.equal(isServerOnlyTool("ws_write"), false);
+  });
+
+  it("refuses a model's call to the keep tool", () => {
+    const { permitted, refused } = partitionByPolicy(
+      [
+        { id: "1", name: "workspace_keep_file" },
+        { id: "2", name: "ws_write" },
+      ],
+      { ceiling: null },
+    );
+    assert.deepEqual(permitted.map((call) => call.name), ["ws_write"]);
+    assert.equal(refused.length, 1);
+    assert.equal(refused[0]!.reason, "server_only");
+  });
+
+  it("lets the server's own call through — even outside the ceiling", () => {
+    const { permitted, refused } = partitionByPolicy(
+      [{ id: "1", name: "workspace_keep_file", server: true }],
+      { ceiling: ["ws_write"] },
+    );
+    assert.equal(permitted.length, 1);
+    assert.equal(refused.length, 0);
+  });
+
+  it("still refuses a server call to a forbidden tool", () => {
+    const { permitted, refused } = partitionByPolicy(
+      [{ id: "1", name: "start_background_run", server: true }],
+      { ceiling: null, forbidden: ["start_background_run"] },
+    );
+    assert.equal(permitted.length, 0);
+    assert.equal(refused[0]!.reason, "forbidden");
   });
 });

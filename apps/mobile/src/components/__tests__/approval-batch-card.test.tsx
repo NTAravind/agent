@@ -206,3 +206,98 @@ describe('the approval batch card', () => {
     assert.doesNotMatch(markup, /Approve all/);
   });
 });
+
+/** A Review Files batch (Phase 5A, step 4): one item per file. */
+const REVIEW_BATCH: ApprovalBatchView = {
+  batchId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+  runId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  decided: false,
+  counts: {
+    total: 2,
+    approved: 0,
+    denied: 0,
+    expired: 0,
+    pending: 2,
+    flagged: 0,
+  },
+  items: [
+    {
+      id: 'file-1',
+      tool: 'workspace_keep_file',
+      args: {
+        path: 'research/report.md',
+        size: 2048,
+        mime: 'text/markdown',
+        description: 'The report the user asked for',
+        content_hash: 'abc123',
+      },
+      args_digest: 'digest-file-1',
+      rationale: 'Written by Researcher',
+      status: 'pending',
+      expires_at: '2026-12-05T10:00:00.000Z',
+      targets: [],
+      flags: [],
+    },
+    {
+      id: 'file-2',
+      tool: 'workspace_keep_file',
+      args: {
+        path: 'notes.csv',
+        size: 512,
+        mime: 'text/csv',
+        description: 'The raw rows',
+        content_hash: 'def456',
+      },
+      args_digest: 'digest-file-2',
+      rationale: 'Written by Researcher',
+      status: 'pending',
+      expires_at: '2026-12-05T10:00:00.000Z',
+      targets: [],
+      flags: [],
+    },
+  ],
+  flagged: [],
+};
+
+describe('the Review Files card (Phase 5A, step 4)', () => {
+  it('shows the path, the size, the description and the author', () => {
+    const { markup } = render({ batch: REVIEW_BATCH });
+
+    assert.match(markup, /research\/report\.md/);
+    assert.match(markup, /2 KB/);
+    assert.match(markup, /text\/markdown/);
+    assert.match(markup, /The report the user asked for/);
+    // The author is the server-written rationale.
+    assert.match(markup, /Written by Researcher/);
+  });
+
+  it('speaks of files, never of recipients', () => {
+    const { markup } = render({ batch: REVIEW_BATCH, confirmingAll: true });
+
+    assert.match(markup, /2 files/);
+    assert.match(markup, /Approve 2 files\?/);
+    assert.doesNotMatch(markup, /recipient/);
+  });
+
+  it('keeps one decision per file', () => {
+    const { decisions } = render({ batch: REVIEW_BATCH });
+
+    pressWithLabel('Approve workspace_keep_file').onPress?.();
+
+    assert.equal(decisions.length, 1);
+    assert.deepEqual(decisions[0], {
+      decisions: [{ id: 'file-1', decision: 'approve' }],
+    });
+  });
+
+  it('denies a file with one request', () => {
+    const { decisions } = render({ batch: REVIEW_BATCH });
+
+    pressWithLabel('Deny workspace_keep_file').onPress?.();
+
+    assert.equal(decisions.length, 1);
+    assert.deepEqual(decisions[0], {
+      decisions: [{ id: 'file-1', decision: 'deny' }],
+    });
+  });
+});

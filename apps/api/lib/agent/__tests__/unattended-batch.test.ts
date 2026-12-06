@@ -272,7 +272,7 @@ describe("an unattended (routine) run's round", () => {
     );
     // ...and merge hands the count to the model:
     assert.match(supervisor, /notExecutedLine\(state\.notExecuted\.length\)/);
-    assert.match(supervisor, /result: runResultPayload\(finalState\)/);
+    assert.match(supervisor, /result: runResultPayload\(\{/);
   });
 });
 

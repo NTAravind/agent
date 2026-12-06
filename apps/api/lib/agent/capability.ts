@@ -1,7 +1,7 @@
 import { loadAgentMcpTools } from "@/lib/mcp/tools-loader";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { declarations } from "@/lib/agent/tools";
-import { CHILD_FORBIDDEN_TOOLS } from "@/lib/policy/tools";
+import { CHILD_FORBIDDEN_TOOLS, SERVER_ONLY_TOOLS } from "@/lib/policy/tools";
 import { workspaceEnabled } from "@/lib/workspace/config";
 import { WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
 
@@ -81,10 +81,14 @@ export const CORE_TOOLS: readonly string[] = [
  *
  * The workspace tools are excluded while the workspace is switched off —
  * a card must never name a tool the Bot cannot actually call.
+ *
+ * The **server-only** tools are excluded as well: a model may never call
+ * them, so a card must not offer them either.
  */
 export function childBuiltinTools(): readonly string[] {
   return Object.keys(declarations)
     .filter((name) => !CHILD_FORBIDDEN_TOOLS.includes(name))
+    .filter((name) => !SERVER_ONLY_TOOLS.includes(name))
     .filter((name) => workspaceEnabled() || !WORKSPACE_TOOL_NAMES.includes(name as never))
     .sort();
 }

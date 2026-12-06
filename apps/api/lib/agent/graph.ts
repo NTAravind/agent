@@ -77,7 +77,7 @@ import {
 import { approvalExecutionKey, approvalInputDigest } from "@/lib/approval-digest";
 import { loadMcpToolsForRun, type McpToolRuntime } from "@/lib/mcp/tools-loader";
 import { loadSkillIndexForRun, narrowToolSet } from "@/lib/skills/load";
-import { filterByCeiling, partitionByPolicy, CHILD_FORBIDDEN_TOOLS } from "@/lib/policy/tools";
+import { filterByCeiling, partitionByPolicy, CHILD_FORBIDDEN_TOOLS, SERVER_ONLY_TOOLS } from "@/lib/policy/tools";
 import { currentTimeContext, DEFAULT_TIMEZONE } from "@/lib/routines/schedule";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { generateTextWithFallback } from "@/lib/models/generate";
@@ -95,7 +95,9 @@ import { filterPrivateTools, privateModelChain } from "@/lib/groups/privacy";
 import type { GroupHandoff, GroupToolContext } from "@/lib/groups/types";
 import { workspaceEnabled } from "@/lib/workspace/config";
 import { WORKSPACE_TOOL_NAMES } from "@/lib/workspace/tools";
-import { manifestForRun } from "@/lib/workspace/service";
+import { manifestForRun, workspaceFileSummaries, type WorkspaceFileSummary } from "@/lib/workspace/service";
+import { runReviewFiles } from "@/lib/workspace/review";
+import { notifyReviewFiles } from "@/lib/agent/notifications";
 import { measurePerf, withPerfScope } from "@/lib/perf";
 
 /**
@@ -296,6 +298,9 @@ export async function generateObjectWithFallback<SCHEMA extends ZodType>(options
  * The workspace tools are only offered when the workspace is switched on
  * (`WORKSPACE_BACKEND=supabase`) — a disabled workspace must not leave a
  * model with tools that cannot work.
+ *
+ * The **server-only** tools are never offered: the server raises them itself
+ * (the Review Files decision), and a model may never call one.
  */
 export function declarationTools(
   mcp?: McpToolRuntime | null,
@@ -310,6 +315,7 @@ export function declarationTools(
       : Object.keys(declarations)
   )
     .filter((name) => !forbidden.includes(name))
+    .filter((name) => !SERVER_ONLY_TOOLS.includes(name))
     .filter((name) => workspaceEnabled() || !WORKSPACE_TOOL_NAMES.includes(name as never));
   for (const name of builtinNames) {
     const declaration = declarations[name as keyof typeof declarations];
@@ -388,6 +394,13 @@ type GraphDeps = {
   timeZone?: string;
   /** Group turn context (Phase 11): adds handoff/consult tools and privacy policy. */
   group?: GroupToolContext;
+  /**
+   * The run is **unattended** (a routine-fired run): there is nobody to ask,
+   * so it never parks — not on a batch approval, and not on the Review
+   * Files card (Phase 5A, step 4). Its files stay `pending_review` and
+   * expire with the TTL.
+   */
+  unattended?: boolean;
 };
 
 function buildGraph(deps: GraphDeps) {
@@ -747,11 +760,19 @@ function buildGraph(deps: GraphDeps) {
     return "observe";
   };
 
-  const routeAfterGate = (state: AgentStateType): "tool_exec" | "act_llm" =>
-    state.pendingCalls.length > 0 ? "tool_exec" : "act_llm";
+  const routeAfterGate = (state: AgentStateType): "tool_exec" | "act_llm" | typeof END =>
+    state.pendingCalls.length > 0
+      ? "tool_exec"
+      : state.reviewPhase
+        ? END
+        : "act_llm";
 
-  const routeAfterToolExec = (state: AgentStateType): "act_llm" | "finalize" =>
-    state.groupHandoff ? "finalize" : "act_llm";
+  const routeAfterToolExec = (state: AgentStateType): "act_llm" | "finalize" | typeof END =>
+    state.reviewPhase
+      ? END
+      : state.groupHandoff
+        ? "finalize"
+        : "act_llm";
 
   // The shared tool round: the same gate and executor the supervisor runs
   // (Phase 3B) — one implementation, one security path.
@@ -769,6 +790,44 @@ function buildGraph(deps: GraphDeps) {
     tools,
   });
 
+  /**
+   * The **Review Files** round (Phase 5A, step 4).
+   *
+   * The run is done; the files it wrote are offered to the user on one card.
+   * The approved keeps become the pending calls of the **same** tool round
+   * the graph already has — the keep runs through the real gate and
+   * executor, with the Phase 2 digest binding and the consume-after-exec
+   * rule. The denied and the expired files are discarded here.
+   *
+   * An unattended run (a routine) never parks: its files stay
+   * `pending_review` and are listed in the run result.
+   */
+  const reviewFilesNode = async (
+    state: AgentStateType,
+  ): Promise<Partial<AgentStateType>> => {
+    await nodeEvent("review_files", "node_start");
+    const review = await runReviewFiles({
+      runId,
+      userId,
+      deps: {
+        // A routine-fired run has nobody to ask: it never parks.
+        ...(deps.unattended ? { unattended: true } : {}),
+        notify: notifyReviewFiles,
+      },
+    });
+    await nodeEvent("review_files", "node_end", {
+      files: review.pending.length + review.kept.length + review.discarded.length,
+      ...(review.kept.length > 0 ? { kept: review.kept.length } : {}),
+      ...(review.discarded.length > 0 ? { discarded: review.discarded.length } : {}),
+      ...(review.pending.length > 0 ? { pending: review.pending.length } : {}),
+    });
+    return {
+      pendingCalls: review.pendingCalls,
+      // The review round is the last one: the routing ends the run after it.
+      reviewPhase: review.pendingCalls.length > 0,
+    };
+  };
+
   const graph = new StateGraph(AgentState)
     .addNode("plan", withPause("plan", planNode))
     .addNode("act_llm", withPause("act_llm", actLlmNode))
@@ -777,6 +836,7 @@ function buildGraph(deps: GraphDeps) {
     .addNode("observe", withPause("observe", observeNode))
     .addNode("self_correct", withPause("self_correct", selfCorrectNode))
     .addNode("finalize", withPause("finalize", finalizeNode))
+    .addNode("review_files", withPause("review_files", reviewFilesNode))
     .addEdge(START, "plan")
     .addEdge("plan", "act_llm")
     .addConditionalEdges("act_llm", (state: AgentStateType) => routeAfterActLlm(state))
@@ -788,7 +848,14 @@ function buildGraph(deps: GraphDeps) {
       return "act_llm";
     })
     .addEdge("self_correct", "act_llm")
-    .addEdge("finalize", END);
+    // The answer is written first; the files the run produced are reviewed
+    // after it (Phase 5A, step 4).
+    .addEdge("finalize", "review_files")
+    // The approved keeps take the normal tool round; a run with nothing to
+    // keep ends here.
+    .addConditionalEdges("review_files", (state: AgentStateType) =>
+      state.pendingCalls.length > 0 ? "tool_gate" : END,
+    );
 
   return graph;
 }
@@ -952,6 +1019,19 @@ export function makeToolNodes(deps: ToolNodesDeps): {
         await appendRunEvent(runId, "error", {
           tool: call.name,
           message: "refused — not available to this run",
+        });
+        continue;
+      }
+      if (reason === "server_only") {
+        // A server-only tool (the Review Files decision): only the server
+        // may call it. A model that forces the call is refused, never
+        // parked on an approval — keeping a file is the user's decision.
+        toolLog.push(
+          `→ ${call.name} is the server's own decision and may not be called by an agent: refused. Do not retry it.`,
+        );
+        await appendRunEvent(runId, "error", {
+          tool: call.name,
+          message: "refused — server-only tool",
         });
         continue;
       }
@@ -1333,15 +1413,21 @@ export function makeToolNodes(deps: ToolNodesDeps): {
  * The **workspace manifest** (Phase 5A) is the list of files the run wrote —
  * paths and metadata only, never the bytes. It is what the next stage (or the
  * next member) receives instead of the content.
+ *
+ * The **workspace files** are the review outcome: what happened to each file
+ * the run wrote (`kept`, `discarded` or still `pending_review` — an
+ * unattended run never parks, so its files wait for the TTL).
  */
 export function agentResultPayload(state: {
   answer: string;
   handoff?: GroupHandoff;
   notExecuted?: readonly ProposedAction[];
   workspaceManifest?: readonly WorkspaceManifestEntry[];
+  workspaceFiles?: readonly WorkspaceFileSummary[];
 }): Record<string, unknown> {
   const notExecuted = state.notExecuted ?? [];
   const manifest = state.workspaceManifest ?? [];
+  const files = state.workspaceFiles ?? [];
   return {
     answer: state.answer,
     ...(state.handoff ? { handoff: state.handoff } : {}),
@@ -1350,6 +1436,9 @@ export function agentResultPayload(state: {
       : {}),
     ...(manifest.length > 0
       ? { workspace_manifest: manifest.map((entry) => ({ ...entry })) }
+      : {}),
+    ...(files.length > 0
+      ? { workspace_files: files.map((entry) => ({ ...entry })) }
       : {}),
   };
 }
@@ -1367,6 +1456,10 @@ async function finalizeRun(
     // already has its answer must not fail because the manifest could not be
     // read.
     const workspaceManifest = await manifestForRun(runId).catch(() => []);
+    // The **review outcome** (Phase 5A, step 4): what happened to each file
+    // of the workspace — kept, discarded, or still waiting for a review (an
+    // unattended run never parks). Best-effort, like the manifest.
+    const workspaceFiles = await workspaceFileSummaries(runId).catch(() => []);
     // The answer is stored on the run row first. The visible transcript row
     // is written by the caller's retryable `persist-run-transcript` step, so
     // a transient database failure never loses the answer and never re-runs
@@ -1382,6 +1475,7 @@ async function finalizeRun(
         ...(finalState.groupHandoff ? { handoff: finalState.groupHandoff } : {}),
         ...(finalState.notExecuted ? { notExecuted: finalState.notExecuted } : {}),
         ...(workspaceManifest.length > 0 ? { workspaceManifest } : {}),
+        ...(workspaceFiles.length > 0 ? { workspaceFiles } : {}),
       }),
       model: finalState.finalModel,
       // `tokens` is this invoke's usage. A run that parked on an approval was
@@ -1567,17 +1661,26 @@ export async function runPolicy(runId: string): Promise<{
   maxToolRounds: number | null;
   isChild: boolean;
   workTaskId: string | null;
+  /**
+   * The routine this run was fired for (null for an interactive run).
+   *
+   * A run that carries one is **unattended**: there is nobody to ask, so it
+   * never parks — not on a batch approval, and not on the Review Files card
+   * (Phase 5A, step 4).
+   */
+  routineId: string | null;
 }> {
   const { data } = await supabaseAdmin()
     .from("agent_runs")
-    .select("parent_run_id, work_task_id")
+    .select("parent_run_id, work_task_id, routine_id")
     .eq("id", runId)
     .maybeSingle();
   const row = data as
-    | { parent_run_id?: string | null; work_task_id?: string | null }
+    | { parent_run_id?: string | null; work_task_id?: string | null; routine_id?: string | null }
     | null;
   const isChild = Boolean(row?.parent_run_id);
   const workTaskId = row?.work_task_id ?? null;
+  const routineId = row?.routine_id ?? null;
   if (!row?.work_task_id) {
     return {
       ceiling: null,
@@ -1585,6 +1688,7 @@ export async function runPolicy(runId: string): Promise<{
       maxToolRounds: null,
       isChild,
       workTaskId,
+      routineId,
     };
   }
 
@@ -1600,6 +1704,7 @@ export async function runPolicy(runId: string): Promise<{
     maxToolRounds: briefToolRounds(brief),
     isChild,
     workTaskId,
+    routineId,
   };
 }
 
@@ -1701,6 +1806,9 @@ async function runAgentInternal(
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: input.tz ?? (await runTimeZone(runId)),
     group: input.group,
+    // A routine-fired run is unattended: it never parks on the Review Files
+    // card (Phase 5A, step 4).
+    unattended: Boolean(policy.routineId),
   }).compile({ checkpointer });
 
   try {
@@ -1811,6 +1919,9 @@ async function resumeAgentRunInternal(input: {
     skillIndex: await loadSkillIndexForRun(runId, userId),
     timeZone: await runTimeZone(runId),
     group: groupContext ?? undefined,
+    // A routine-fired run is unattended: it never parks on the Review Files
+    // card (Phase 5A, step 4).
+    unattended: Boolean(policy.routineId),
   }).compile({ checkpointer });
 
   try {

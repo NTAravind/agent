@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   WORKSPACE_UNTRUSTED_NOTICE,
+  keepWorkspaceFile,
   listWorkspaceFiles,
   readWorkspaceFile,
   resolveWorkspaceContext,
@@ -31,6 +32,37 @@ import {
 
 /** The names of the workspace tools. */
 export const WORKSPACE_TOOL_NAMES = ["ws_write", "ws_read", "ws_list"] as const;
+
+/**
+ * The **server-only** workspace tool: the Review Files decision.
+ *
+ * The server raises it as an approval row (one per file) and executes it on
+ * the parent's behalf once the user approved it. A model may never call it —
+ * keeping a file is the user's decision.
+ */
+export const WORKSPACE_KEEP_TOOL = "workspace_keep_file";
+
+/** The args of a keep call — exactly these five keys. */
+export const WorkspaceKeepArgsSchema = z.object({
+  /** The relative path inside the workspace. */
+  path: z.string().min(1).max(400),
+  /** The size in bytes (what the card showed). */
+  size: z.number().int().min(0),
+  /** The media type (what the card showed). */
+  mime: z.string().min(1).max(200),
+  /** What the file is for (what the card showed). */
+  description: z.string().max(1000),
+  /** The sha256 of the bytes (what the card showed). */
+  content_hash: z.string().min(1).max(128),
+});
+export type WorkspaceKeepArgs = z.infer<typeof WorkspaceKeepArgsSchema>;
+
+/** The declaration of the keep tool (server-only — never offered to a model). */
+export const workspaceKeepToolDeclaration = {
+  description:
+    "Keep a reviewed workspace file: move it out of the temporary area into the user's kept artifacts. The server raises this call after the user approved it on the Review Files card.",
+  inputSchema: WorkspaceKeepArgsSchema,
+} as const;
 
 /** The declarations of the workspace tools. */
 export const workspaceToolDeclarations = {
@@ -163,5 +195,37 @@ export async function executeWorkspaceList(
     files,
     count: files.length,
     notice: WORKSPACE_UNTRUSTED_NOTICE,
+  };
+}
+
+/**
+ * Executes the server-only `workspace_keep_file`.
+ *
+ * The file is copied out of `.temp/` into `artifacts/`, **verified** (the
+ * copy's hash must match the original), and only then is the source removed.
+ * The order makes the operation resumable: a crash after the copy leaves the
+ * destination in place, and the retry finds it, verifies it and finishes.
+ *
+ * The content hash travels with the call (the card showed it): a file that
+ * changed since it was offered is not kept.
+ */
+export async function executeWorkspaceKeep(
+  args: WorkspaceKeepArgs,
+  context: { userId: string; runId: string },
+  deps: WorkspaceDeps = {},
+): Promise<unknown> {
+  const workspace = await contextFor(context.runId, context.userId, deps);
+  const result = await keepWorkspaceFile(
+    workspace,
+    { path: args.path, content_hash: args.content_hash },
+    deps,
+  );
+  return {
+    kept: true,
+    path: result.path,
+    content_hash: result.content_hash,
+    resumed: result.resumed,
+    message:
+      "The file was kept — it now lives in the user's kept artifacts for this task.",
   };
 }

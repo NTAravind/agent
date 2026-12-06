@@ -15,6 +15,7 @@ import {
 import { acceptProposals, supabaseProposalStore } from "@/lib/agent/proposals";
 import type { ToolCallInfo } from "@/lib/agent/tools";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { WORKSPACE_KEEP_TOOL } from "@/lib/workspace/tools";
 
 /**
  * Batch approvals (Phase 3B, ADR §7 amended): the parent raises **one**
@@ -349,6 +350,24 @@ export function buildBatchRows(input: {
 export type ApprovalBatchStore = {
   /** The run's batch rows, oldest batch first (one batch per run). */
   findRunBatch(runId: string): Promise<BatchApprovalRow[]>;
+  /**
+   * **Every** batch row of the run, oldest first.
+   *
+   * A run may carry more than one batch: the action batch of a delegated
+   * round and the Review Files batch of Phase 5A. The sweep needs all of
+   * them — it must not decide one while the other still waits for a human.
+   */
+  findRunBatches?(runId: string): Promise<BatchApprovalRow[]>;
+  /**
+   * The run's **Review Files** batch (Phase 5A, step 4): the rows whose tool
+   * is `workspace_keep_file`, oldest batch first.
+   *
+   * The lookup is **kind-aware**: the action batch and the review batch are
+   * told apart by the tool their rows carry, so neither shadows the other.
+   * A run that has no review batch has none — an empty list, never the
+   * action batch.
+   */
+  findRunReviewBatch?(runId: string): Promise<BatchApprovalRow[]>;
   /** Inserts every row in one statement — all of the batch or none of it. */
   insertBatch(rows: BatchRowInsert[]): Promise<void>;
   /** The proposals the root's children stored on their work tasks. */
@@ -376,6 +395,32 @@ export const supabaseApprovalBatchStore: ApprovalBatchStore = {
     const rows = (data ?? []) as BatchApprovalRow[];
     // Oldest batch wins: a stray second batch (a concurrent first raise)
     // never shadows the one the card showed; its rows drain at their TTL.
+    const batchId = rows[0]?.batch_id;
+    if (!batchId) return [];
+    return rows.filter((row) => row.batch_id === batchId);
+  },
+  findRunBatches: async (runId) => {
+    const { data, error } = await supabaseAdmin()
+      .from("approvals")
+      .select(BATCH_COLUMNS)
+      .eq("run_id", runId)
+      .not("batch_id", "is", null)
+      .order("created_at", { ascending: true });
+    if (error) throw new Error(`Could not read the run's batches: ${error.message}`);
+    return (data ?? []) as BatchApprovalRow[];
+  },
+  findRunReviewBatch: async (runId) => {
+    const { data, error } = await supabaseAdmin()
+      .from("approvals")
+      .select(BATCH_COLUMNS)
+      .eq("run_id", runId)
+      .eq("tool_name", WORKSPACE_KEEP_TOOL)
+      .not("batch_id", "is", null)
+      .order("created_at", { ascending: true });
+    if (error) throw new Error(`Could not read the review batch: ${error.message}`);
+    const rows = (data ?? []) as BatchApprovalRow[];
+    // Oldest batch wins: a stray second batch never shadows the one the
+    // card showed; its rows drain at their TTL.
     const batchId = rows[0]?.batch_id;
     if (!batchId) return [];
     return rows.filter((row) => row.batch_id === batchId);
