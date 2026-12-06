@@ -23,6 +23,25 @@ export function supabaseAdmin(): SupabaseClient {
 }
 
 /**
+ * Test hook: swap the service-role client.
+ *
+ * The Phase 4 end-to-end test runs the **production** code paths (the routine
+ * scheduler, the supervisor graph, the agent graph, the work-task writer)
+ * against an in-memory database. Every module that reads through
+ * `supabaseAdmin()` then sees the same world, so the test exercises the real
+ * queries instead of a hand-written imitation of them.
+ *
+ * Returns a restore function. Test-only — never called by the app.
+ */
+export function __setSupabaseAdminForTests(next: SupabaseClient | null): () => void {
+  const previous = client;
+  client = next ?? undefined;
+  return () => {
+    client = previous;
+  };
+}
+
+/**
  * Times the PostgREST request behind every Supabase query. The operation name
  * is only the table/RPC name: filters, row values and request bodies are never
  * logged.

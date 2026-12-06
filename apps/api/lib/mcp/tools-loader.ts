@@ -87,6 +87,28 @@ type PermissionRow = {
   risk_level: string;
 };
 
+/** The loader the agent's MCP runtime is resolved through. */
+type AgentMcpLoader = (userId: string, agentId: string) => Promise<McpToolRuntime>;
+
+let agentMcpLoader: AgentMcpLoader | null = null;
+
+/**
+ * Test hook: replace the MCP loader (the whole runtime, tools included).
+ *
+ * The Phase 4 end-to-end test needs mock tools — a read the server vouches
+ * for and a sensitive send — without a live MCP server. Returns a restore
+ * function. Test-only — never called by the app.
+ */
+export function __setAgentMcpLoaderForTests(
+  loader: AgentMcpLoader | null,
+): () => void {
+  const previous = agentMcpLoader;
+  agentMcpLoader = loader;
+  return () => {
+    agentMcpLoader = previous;
+  };
+}
+
 /**
  * Loads the MCP runtime for one agent. Returns an empty runtime (not null)
  * when nothing is attached, so call sites don't branch.
@@ -103,6 +125,10 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
     },
   };
   if (!agentId) return empty;
+
+  // A test may stand in for the whole loader (the Phase 4 end-to-end test
+  // runs against mock tools — no live MCP server, no network).
+  if (agentMcpLoader) return await agentMcpLoader(userId, agentId);
 
   const admin = supabaseAdmin();
 

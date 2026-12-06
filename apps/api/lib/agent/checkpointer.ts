@@ -4,6 +4,7 @@ import { optionalEnv } from "@/lib/env";
 import { currentPerfScope, perfTraceEnabled, tracePerf } from "@/lib/perf";
 
 import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
+import type { BaseCheckpointSaver } from "@langchain/langgraph";
 
 /**
  * Postgres checkpointer for the agent graph (LangGraph state persistence).
@@ -27,6 +28,27 @@ export function isCheckpointerConfigured(): boolean {
   return Boolean(optionalEnv("DATABASE_URL"));
 }
 
+/** The checkpointer the graphs are compiled with. */
+export type AgentCheckpointer = BaseCheckpointSaver;
+
+let testCheckpointer: AgentCheckpointer | null = null;
+
+/**
+ * Test hook: replace the checkpointer (the Phase 4 end-to-end test runs the
+ * real graphs against an in-memory saver — no Postgres, no network).
+ *
+ * Returns a restore function. Test-only — never called by the app.
+ */
+export function __setCheckpointerForTests(
+  saver: AgentCheckpointer | null,
+): () => void {
+  const previous = testCheckpointer;
+  testCheckpointer = saver;
+  return () => {
+    testCheckpointer = previous;
+  };
+}
+
 async function init(): Promise<PostgresSaver> {
   const url = optionalEnv("DATABASE_URL");
   if (!url) {
@@ -48,7 +70,8 @@ async function init(): Promise<PostgresSaver> {
   return saver;
 }
 
-export async function getCheckpointer(): Promise<PostgresSaver | null> {
+export async function getCheckpointer(): Promise<AgentCheckpointer | null> {
+  if (testCheckpointer) return testCheckpointer;
   if (!isCheckpointerConfigured()) return null;
 
   holder.setupPromise ??= init().catch((error) => {
