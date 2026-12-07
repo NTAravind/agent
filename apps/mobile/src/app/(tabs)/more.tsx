@@ -79,7 +79,9 @@ export default function MoreScreen() {
         throw new ApiRequestError(401, 'unauthorized', 'No active session.');
       }
       const result = await apiFetchDebug('/api/health', {
-        token: sessionData.session.access_token,
+        // Strip all whitespace incl. newlines — OkHttp (Android) rejects 0x0a
+        // in Authorization header values with IllegalArgumentException.
+        token: sessionData.session.access_token?.replace(/\s/g, ''),
       });
       if (result.status === 200) {
         setHealth('All systems operational');

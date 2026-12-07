@@ -238,7 +238,9 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
         model: modelId,
         getToken: async () => {
           const { data } = await supabase.auth.getSession();
-          return data.session?.access_token ?? null;
+          // Strip all whitespace incl. newlines — OkHttp (Android) rejects 0x0a
+          // in Authorization header values with IllegalArgumentException.
+          return data.session?.access_token?.replace(/\s/g, '') ?? null;
         },
       }),
     [threadId, modelId],

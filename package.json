@@ -17,6 +17,7 @@
     "test": "npm run test --workspace api"
   },
   "devDependencies": {
+    "supabase": "^3.4.0",
     "typescript": "^5"
   },
   "dependencies": {
