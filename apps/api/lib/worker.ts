@@ -339,7 +339,7 @@ class PgNotifyClient {
       idleTimeoutMillis: 30000,
     });
 
-    this.pool.on("error", (err) => {
+    this.pool.on("error", (err: Error) => {
       console.error("[worker] PostgreSQL client error:", err);
     });
   }

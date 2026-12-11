@@ -260,7 +260,7 @@ describe("a multi-round fixture with a mock MCP read", () => {
       expire: async () => {},
     };
 
-    const mockLoadContext = (): RunContextRow =>
+    const mockLoadContext = async (): Promise<RunContextRow | null> =>
       ({
         id: "run-1",
         user_id: "user-1",
@@ -281,7 +281,7 @@ describe("a multi-round fixture with a mock MCP read", () => {
       mcp,
       effectLedger: () => inMemoryToolEffectLedger(),
       consume: async () => true,
-      loadContext: mockLoadContext(),
+      loadContext: mockLoadContext,
     });
 
     const tools = allTools();

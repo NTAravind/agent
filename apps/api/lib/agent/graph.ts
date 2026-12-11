@@ -11,6 +11,7 @@ import { z, type ZodType } from "zod";
 
 import type { ProposedAction, WorkspaceManifestEntry } from "@agent/shared";
 
+import type { RunContextRow } from "@/lib/agent/runs";
 import {
   appendPerfRunEvent,
   appendRunEvent,
@@ -921,6 +922,11 @@ export type ToolNodesDeps = {
   effectLedger?: (runId: string) => ToolEffectLedger;
   /** Consumes an approval after the effect (default: the conditional write). */
   consume?: (approvalId: string) => Promise<boolean>;
+  /**
+   * Reads the run context (default: loadRunContext). Injected in tests to avoid
+   * database calls for dependency injection and time-travel testing.
+   */
+  loadContext?: (runId: string) => Promise<RunContextRow | null>;
 };
 
 /**
@@ -1200,30 +1206,59 @@ export function makeToolNodes(deps: ToolNodesDeps): {
           continue;
         }
 
-        // The call needs a decision: open (or re-use) the approval row and
-        // park the run. The row is the source of truth for what happens next.
-        if (outcome.created) {
-          await appendRunEvent(runId, "tool_call", {
+        if (outcome.kind === "park") {
+          // The call needs a decision: open (or re-use) the approval row and
+          // park the run. The row is the source of truth for what happens next.
+          if (outcome.created) {
+            await appendRunEvent(runId, "tool_call", {
+              tool: call.name,
+              args: truncate(call.args, 400),
+              approvalId: outcome.approval.id,
+            });
+          }
+          await updateRun(runId, { status: "awaiting_approval" });
+
+          // Parks the run; resume continues after this call returns.
+          void interrupt({ approvalId: outcome.approval.id, tool: call.name });
+
+          // Reached only when the interrupt returned (a resume): the decision
+          // is still open, so the call must not run.
+          toolLog.push(
+            `→ ${call.name} is still waiting for a decision and was not executed.`,
+          );
+          await appendRunEvent(runId, "error", {
             tool: call.name,
-            args: truncate(call.args, 400),
-            approvalId: outcome.approval.id,
+            message: "approval still pending",
           });
+          parked = true;
+          continue;
         }
-        await updateRun(runId, { status: "awaiting_approval" });
 
-        // Parks the run; resume continues after this call returns.
-        void interrupt({ approvalId: outcome.approval.id, tool: call.name });
+        if (outcome.kind === "show_integration_prompt") {
+          // MCP tool has no active connection: show the integration prompt.
+          toolLog.push(
+            `→ ${call.name} requires an MCP connection to ${outcome.serverName}: the user must connect the server before the tool can run.`,
+          );
+          await appendRunEvent(runId, "message", {
+            node: "tool_gate",
+            message: "mcp_connection_required",
+            tool: call.name,
+            connectionId: outcome.connectionId,
+            serverSlug: outcome.serverSlug,
+            serverName: outcome.serverName,
+            authorizeUrl: outcome.authorizeUrl,
+          });
+          // The run pauses; the connection being established resumes it.
+          parked = true;
+          continue;
+        }
 
-        // Reached only when the interrupt returned (a resume): the decision
-        // is still open, so the call must not run.
+        // Unhandled outcome kind - should never reach here
         toolLog.push(
-          `→ ${call.name} is still waiting for a decision and was not executed.`,
+          `→ ${call.name} had an unexpected gate outcome: parked run with no clear path forward.`,
         );
-        await appendRunEvent(runId, "error", {
-          tool: call.name,
-          message: "approval still pending",
-        });
         parked = true;
+        continue;
       }
     }
 

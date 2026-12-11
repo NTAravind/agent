@@ -73,7 +73,7 @@ function runtime(): McpToolRuntime {
   };
 }
 
-const mockLoadContext = (): RunContextRow =>
+const mockLoadContext = async (): Promise<RunContextRow | null> =>
   ({
     id: RUN,
     user_id: USER,
@@ -108,7 +108,7 @@ function fixture(options: { approvalMode: "gate" | "deny" }) {
     gateStore,
     mcp: runtime(),
     effectLedger: () => inMemoryToolEffectLedger(),
-    loadContext: mockLoadContext(),
+    loadContext: mockLoadContext,
     consume: async () => true,
   });
   return {

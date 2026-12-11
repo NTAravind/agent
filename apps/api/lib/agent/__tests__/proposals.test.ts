@@ -424,7 +424,7 @@ describe("the child's gate round (step 7)", () => {
       },
     };
 
-    const mockLoadContext = (): RunContextRow =>
+    const mockLoadContext = async (): Promise<RunContextRow | null> =>
       ({
         id: CHILD_RUN,
         user_id: USER,
@@ -444,7 +444,7 @@ describe("the child's gate round (step 7)", () => {
       approvalMode: "deny",
       workTaskId: USER_TASK,
       gateStore: store,
-      loadContext: mockLoadContext(),
+      loadContext: mockLoadContext,
     });
 
     // The node returning at all proves the run kept going: a park would

@@ -263,7 +263,7 @@ describe("the lead executes through the shared tool round (source)", () => {
 
 // --- The shared gate decides from the rows (behavioral) ---------------------
 
-const mockLoadContext = (): RunContextRow =>
+const mockLoadContext = async (): Promise<RunContextRow | null> =>
   ({
     id: RUN,
     user_id: USER,
@@ -323,7 +323,7 @@ function gateFixture(options: {
       events.push({ type, payload: payload ?? {} });
     },
     gateStore: store,
-    loadContext: mockLoadContext(),
+    loadContext: mockLoadContext,
     ...(options.ceiling !== undefined ? { ceiling: options.ceiling } : {}),
     ...(options.forbiddenTools ? { forbiddenTools: options.forbiddenTools } : {}),
   });
@@ -496,7 +496,7 @@ function execFixture(
       declarations: {},
     } as unknown as McpToolRuntime,
     effectLedger: () => ledger,
-    loadContext: mockLoadContext(),
+    loadContext: mockLoadContext,
     consume: async (approvalId) => {
       order.push(`consume:${approvalId}`);
       consumed.push(approvalId);
