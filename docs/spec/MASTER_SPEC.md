@@ -13,6 +13,7 @@ A personal, always-available AI assistant you can use from your phone (Expo) and
 - G5. Runs anywhere (cloud), **free**, single user.
 - G6. Provider-agnostic: Google, Groq, OpenRouter, Mistral, DeepSeek, Hugging Face and Cohere selectable per chat/agent via the AI SDK, with automatic fallback.
 - G7. Dynamic agent groups: several configured agents can hold a durable group chat, consult one another, and hand work forward with bounded routing, approvals, and privacy enforcement.
+- G8. Durable work tracking: background work is represented as work tasks/runs with safe approval batching and a reviewable workspace for generated files.
 
 ## 3. Non-goals (v1)
 - Multi-user, teams, billing, public sharing.

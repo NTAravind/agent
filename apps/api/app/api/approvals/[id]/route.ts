@@ -1,7 +1,6 @@
 import { requireUser, toErrorResponse } from "@/lib/auth";
 import { decideApproval } from "@/lib/approvals";
-import { inngest } from "@/lib/inngest/client";
-import { approvalDecided } from "@/lib/inngest/events";
+import { enqueueApprovalResume } from "@/lib/jobs";
 import { updateRun } from "@/lib/agent/runs";
 
 /**
@@ -49,14 +48,12 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     // The run is awake again either way (deny → the graph re-plans).
     await updateRun(approval.run_id, { status: "running" });
 
-    await inngest.send(
-      approvalDecided.create({
-        approvalId: approval.id,
-        runId: approval.run_id,
-        userId: user.id,
-        decision: body.decision,
-      }),
-    );
+    await enqueueApprovalResume({
+      approvalId: approval.id,
+      runId: approval.run_id,
+      userId: user.id,
+      decision: body.decision as "approve" | "deny",
+    });
 
     return Response.json({ ok: true, status });
   } catch (error) {

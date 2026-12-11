@@ -152,6 +152,20 @@ the next group run in the same conversation continues from it instead of startin
 `group_thread` for a thread that belongs to a group. Group messages are group runs, never a chat
 stream.
 
+## 3f. Bot views, work tasks, and workspace (Phase 5)
+These are read-model / file routes for the Bot UI. All require `requireUser()` and scope service-role reads by `user_id` (foreign/unknown resources return **404**).
+
+| Method | Route | Description |
+|---|---|---|
+| GET | `/api/agents/:id/overview` | One bounded Bot-screen payload: live task, stage/child counts, active specialists, recent safe activity, pending approval count, recent finished tasks, workspace file counts, routine count |
+| GET | `/api/work-tasks?agent_id=&status=&root_only=&limit=&offset=` | List caller-owned work tasks (filters: one Bot, one status, root-only) |
+| GET | `/api/work-tasks/:id` | Task detail: tree, attempts, latest answer/result summary, not-executed proposals, workspace files/manifest |
+| GET | `/api/workspace/files?status=&limit=&offset=` | List caller-owned workspace files plus quota/usage. When workspace is disabled (`WORKSPACE_BACKEND!=supabase`) returns `enabled:false` with no files |
+| GET | `/api/workspace/files/:id/content` | Read a text-like workspace file as **untrusted** data. Own files only (**404** otherwise), text-like only (**415**), size-bounded (**413**), disabled workspace **409** `workspace_disabled` |
+| DELETE | `/api/workspace/files/:id` | Discard/delete a caller-owned workspace file (frees quota). Idempotent; no approval; disabled workspace **409** |
+
+**Workspace notes:** workspace is feature-flagged off by default. `ws_write/ws_read/ws_list` are agent tools (not HTTP routes) that write temp text files inside the run root. At run end temp files move to `pending_review` and a `workspace_keep_file` batch approval is raised; keep copies temp→artifacts and verifies hash/size, discard deletes.
+
 ## 4. Agents, runs, approvals
 | Method | Route | Description |
 |---|---|---|
@@ -166,8 +180,11 @@ stream.
 | POST | `/api/runs/:id/pause` | Pause an unfinished run (cascades to unfinished supervisor children); idempotent, **409** when already finished |
 | POST | `/api/runs/:id/resume` | Resume a paused run → **202** `{ ok }` (queued as `run/resumed`); **409** when not paused or the agent is asleep; a run paused while parked on an undecided approval restores `awaiting_approval` instead of invoking |
 | POST | `/api/runs/:id/cancel` | Cancel an unfinished run (cascades to unfinished supervisor children); idempotent, **409** when already finished |
-| GET | `/api/approvals?status=pending` | Pending approvals |
-| POST | `/api/approvals/:id` | `{ decision: "approve"\|"deny", edits? }` → emits `approval/decided` |
+| GET | `/api/approvals?status=pending` | List approvals by status (`pending` default; also `approved`, `denied`, `expired`) |
+| GET | `/api/approvals/inbox?agent_id=&limit=` | Grouped pending-approval inbox (batch entries + lone approvals), sorted by soonest expiry; optional `agent_id` filter |
+| GET | `/api/approvals/batch/:batchId` | Read one owned batch as the card view: decidable `items` plus verification-`flagged` items (never decidable/executable) |
+| POST | `/api/approvals/:id` | `{ decision: "approve"\|"deny" }` → records decision and emits `approval/decided` (resumes the parked run). **409** for batch items — decide them via the batch route |
+| POST | `/api/approvals/batch/:batchId` | Decide a batch atomically: `{ decisions?: [{id,decision}], all?: "approve"\|"deny", confirm?: {count, distinctTargets} }`. `approve-all` requires server-recomputed `confirm`; verify-flagged items are never decidable; expired items are stored as denied; resumes only when this request closes the batch |
 
 **Ordinary Task Mode:** `POST /api/agents/run` creates or reuses an ordinary thread before the run starts. A client-generated thread UUID is preserved; an existing thread's persisted agent remains authoritative (a mismatched request is **409** `agent_mismatch`), while an unscoped thread is bound to the requested/default agent. The user's Task Mode turn is stored with `messages.run_id = runId`, and a successful root run stores its final assistant answer with the same `run_id`; group, child, Supervisor-child, and routine runs keep their own persistence paths. The response includes the resolved `threadId` so the client can continue the same conversation.
 
@@ -178,6 +195,10 @@ stream.
 **Task Mode transcript durability:** the run's answer is written to the run row first (a strict write — a failed write fails the run step), and the visible transcript row is written by a separate, idempotent Inngest step (`persist-run-transcript`, message id = run id). A database failure therefore retries the write instead of re-running the agent, and it is never silently swallowed.
 
 **Pause & sleep:** `paused` is a first-class run status. Pause flips only the status row — every node in both graphs sits behind a status boundary (`assertRunActive`, `apps/api/lib/agent/pause.ts`), so the graph stops at the next node boundary with the LangGraph checkpoint left before that node. The stop is control flow, not failure: `runAgent`/`runSupervisor` return `{status:"paused"}` (or `cancelled`) without failing the run, so the Inngest function succeeds and `onFailure` never fires. Resume emits `run/resumed`, which continues via `invoke(null)` — the boundary node re-runs and everything before it replays from the Postgres checkpointer (an empty thread falls back to a fresh input invoke). Resuming a run parked on an *undecided* approval restores `awaiting_approval` instead of invoking: `invoke(null)` would resume the interrupt with an undefined value and the tool gate would read the still-pending row as denied. Pause, cancel and sleep all cascade to unfinished supervisor children; a paused child parks its supervisor's `fan_out`, which resumes it from its own checkpoint on the parent's resume.
+
+**Run dispatch/resume semantics:** `executeRun` routes by kind (`group`/`group-member`/`supervisor`/`agent`). Group-member child runs always use the single-agent graph. Delegated children run in approval `deny` mode (sensitive calls become proposals, not parks). On `approval/decided` Inngest resumes supervisor graphs for supervisor runs and the single-agent graph otherwise. On `run/resumed` it reconciles the linked work task, restores `awaiting_approval` when an undecided approval is still pending, and otherwise resumes from the checkpoint.
+
+**Work task/run linkage:** runs may carry `work_task_id`, `routine_id`, `idempotency_key`, and `thread_context`. Routine ticks create the work task first (idempotent by routine occurrence client request id), then the linked run. `start_background_run` creates/reuses a task+run and dispatches Inngest; delegated children may not start background work.
 
 **Supervisor runs:** runs whose agent has `is_supervisor = true` execute the dedicated supervisor graph `delegate → fan_out → verify → merge` (`apps/api/lib/agent/supervisor.ts`) instead of the single-agent graph. `delegate` emits ≥2 structured briefs on distinct specialist agents (capped at 4); `fan_out` creates full single-agent child runs (`agent_runs.parent_run_id`, idempotent on Inngest retry) and runs them in parallel with `approvalMode: "deny"` — children auto-deny sensitive tools instead of parking on approvals (v1 decision, not yet approval-gated); `verify` cross-checks their outputs with a model from a *different* provider than the workers (`pickCrossProviderModel`, keyed providers only); `merge` synthesizes the final answer with the run's model chain, applying the verifier's corrections. Fewer than 2 specialists falls back to the single-agent graph plus a `message` event. Dispatch is `executeRun` (`apps/api/lib/agent/execute.ts`), used by both POST `/api/agents/run` and the Inngest handler.
 
@@ -254,6 +275,11 @@ Listing CRUD is validated by the shared zod schemas in `packages/shared/src/mcp.
 | `ask_agent(agent, question)` | no | Group-only: quick consult; returns the answer to the caller without transferring control |
 | `post_to_group(message)` | no | Group-only: persists a visible progress update in the group chat |
 | `create_monitor(url,...)` | yes | |
+| `start_background_run(objective, task?, idempotency_key?)` | no | Creates/reuses a durable work task + agent run and dispatches Inngest; delegated children may not start background work |
+| `get_task_status(run_id?)` / `list_background_tasks(...)` | no | Read caller-owned background run/task status (scoped to the same agent/thread when running inside a task thread) |
+| `ws_write(path,content,mime?,description?,deliverable?)` | no | Workspace temp-file write (text-like only, size/quota limited, server-resolved path). Only offered when `WORKSPACE_BACKEND=supabase` |
+| `ws_read(path)` / `ws_list()` | no | Read/list run workspace files; reads return untrusted-data notice. Only offered when workspace enabled |
+| `workspace_keep_file` | **server-only** (approval) | Never offered to models. Review Files batch-approval action that keeps an approved temp file into artifacts |
 | MCP tools | per-tool flag | Default **yes** |
 
 **Conditional approvals:** the gate resolves the target row's `created_by` server-side (scoped to the run's user). `created_by='user'` → the call parks for approval; `agent`/`suggested` → it runs immediately; an unverifiable target (no id, row gone, wrong owner) → **requires** approval.

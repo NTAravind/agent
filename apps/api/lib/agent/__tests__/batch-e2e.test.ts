@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import { ProposedActionsSchema, type ProposedAction } from "@agent/shared";
 
+import type { RunContextRow } from "@/lib/agent/runs";
 import { approvalExecutionKey, approvalInputDigest } from "@/lib/approval-digest";
 import type { ApprovalGateStore } from "@/lib/approval-gate";
 import {
@@ -416,6 +417,16 @@ describe("the round end to end (step 8)", () => {
         await ledger.record(effect);
       },
     };
+    const mockLoadContext = async (): Promise<RunContextRow | null> => ({
+      user_id: USER,
+      agent_id: null,
+      work_task_id: null,
+      thread_id: null,
+      model: null,
+      tz: null,
+      parent_run_id: null,
+      routine_id: null,
+    });
     const { toolGateNode, toolExecNode } = makeToolNodes({
       runId: PRIMARY_RUN,
       userId: USER,
@@ -425,6 +436,7 @@ describe("the round end to end (step 8)", () => {
       mcp,
       effectLedger: () => watchedLedger,
       consume: round.consume,
+      loadContext: mockLoadContext,
     });
 
     const gated = await toolGateNode({ pendingCalls: out.pendingCalls ?? [], toolLog: [] });

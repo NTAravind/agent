@@ -114,7 +114,7 @@ export default function WorkTaskScreen() {
           <TaskDetailView
             detail={detail}
             onOpenRun={(runId) => {
-              router.push({ pathname: '/run', params: { id: runId } });
+              router.push({ pathname: '/run', params: { id: runId } } as never);
             }}
             onOpenTask={(otherTaskId) => {
               router.push({ pathname: '/work-tasks/[id]', params: { id: otherTaskId } } as never);

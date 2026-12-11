@@ -4,6 +4,8 @@ import {
   type Agent,
   type AgentAvatar,
   type AgentSummary,
+  PermissionModeSchema,
+  DEFAULT_PERMISSION_MODE,
 } from "@agent/shared";
 
 import { primeMobileModel } from "@/lib/models/catalog";
@@ -13,7 +15,7 @@ import { supabaseAdmin } from "@/lib/supabase/server";
 
 /** Columns every agent route reads — `system_prompt` is exposed as `instructions`. */
 export const AGENT_COLUMNS =
-  "id, user_id, name, role, system_prompt, model, fallback_models, avatar, is_supervisor, sleeping, primary_thread_id, created_at";
+  "id, user_id, name, role, system_prompt, model, fallback_models, avatar, is_supervisor, sleeping, primary_thread_id, config, created_at";
 
 export type AgentRow = {
   id: string;
@@ -27,12 +29,19 @@ export type AgentRow = {
   is_supervisor: boolean | null;
   sleeping: boolean | null;
   primary_thread_id?: string | null;
+  config?: Record<string, unknown>;
   created_at: string;
 };
 
 /** Maps a DB row to the shared camelCase `Agent` shape. */
 export function rowToAgent(row: AgentRow, toolCount = 0): Agent {
   const avatar = AgentAvatarSchema.safeParse(row.avatar);
+  // Permission mode is stored in agents.config.jsonb as { permissionMode: "human" }
+  const config = (row.config ?? {}) as Record<string, unknown>;
+  const permissionModeRaw = config.permissionMode;
+  const permissionModeParsed = PermissionModeSchema.safeParse(permissionModeRaw);
+  const permissionMode = permissionModeParsed.success ? permissionModeParsed.data : DEFAULT_PERMISSION_MODE;
+
   return {
     id: row.id,
     name: row.name,
@@ -45,6 +54,7 @@ export function rowToAgent(row: AgentRow, toolCount = 0): Agent {
     isSleeping: row.sleeping ?? false,
     toolCount,
     primaryThreadId: row.primary_thread_id ?? null,
+    permissionMode,
     createdAt: row.created_at,
   };
 }

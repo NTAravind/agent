@@ -10,8 +10,7 @@ import {
   type CreateRunInput,
   type RunContextRow,
 } from "@/lib/agent/runs";
-import { inngest } from "@/lib/inngest/client";
-import { agentRunRequested } from "@/lib/inngest/events";
+import { enqueueAgentRun } from "@/lib/jobs";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import {
   createWorkTask,
@@ -139,9 +138,9 @@ async function defaultThreadAgent(
   return (data as { agent_id?: string | null } | null)?.agent_id ?? null;
 }
 
-/** The default dispatcher — Inngest. */
+/** The default dispatcher — enqueues job for worker. */
 async function defaultSend(event: BackgroundRunEvent): Promise<void> {
-  await inngest.send(agentRunRequested.create(event));
+  await enqueueAgentRun(event);
 }
 
 /**

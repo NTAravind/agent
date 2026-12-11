@@ -2,8 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 import { optionalEnv } from "@/lib/env";
 import { getSoleUserId } from "@/lib/auth";
-import { inngest } from "@/lib/inngest/client";
-import { vaultChanged } from "@/lib/inngest/events";
+import { enqueueVaultChanged } from "@/lib/jobs";
 
 /**
  * POST /api/webhooks/github — a push to the vault repo triggers a re-index.
@@ -72,7 +71,7 @@ export async function POST(request: Request) {
     );
   }
 
-  await inngest.send(vaultChanged.create({ userId, ref: payload.repository?.full_name }));
+  await enqueueVaultChanged({ userId, ref: payload.repository?.full_name });
 
   return Response.json({ ok: true, queued: true });
 }

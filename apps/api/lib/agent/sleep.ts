@@ -1,6 +1,5 @@
 import { ACTIVE_RUN_STATUSES, runError } from "@/lib/agent/runs";
-import { inngest } from "@/lib/inngest/client";
-import { runResumed } from "@/lib/inngest/events";
+import { enqueueRunResume } from "@/lib/jobs";
 import { supabaseAdmin } from "@/lib/supabase/server";
 
 /**
@@ -100,7 +99,7 @@ export async function wakeAgent(
   const allIds = [...ids, ...(parents ?? []).map((row) => row.id as string)];
 
   for (const runId of allIds) {
-    await inngest.send(runResumed.create({ runId, userId }));
+    await enqueueRunResume({ runId, userId });
   }
 
   return { sleeping: false, resumedRuns: allIds.length };

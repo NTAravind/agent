@@ -1,5 +1,9 @@
 import { approvalInputDigest } from "@/lib/approval-digest";
-import type { ApprovalRow } from "@/lib/approvals";
+import type { PermissionMode } from "@agent/shared/mcp";
+import type { Approval } from "@agent/shared";
+
+import { checkAgentToolPermission } from "@/lib/approvals";
+import { loadAgentMcpAttachments, type AgentMcpAttachment } from "@/lib/mcp/tools-loader";
 
 /**
  * The tool gate's decision for one exact call.
@@ -33,9 +37,9 @@ export type ApprovalGateStore = {
     runId: string;
     toolName: string;
     argsDigest: string;
-  }): Promise<ApprovalRow | null>;
+  }): Promise<Approval | null>;
   /** The newest approval without a digest (created before the binding). */
-  findLegacy(input: { runId: string; toolName: string }): Promise<ApprovalRow | null>;
+  findLegacy(input: { runId: string; toolName: string }): Promise<Approval | null>;
   /** Opens a new pending approval bound to these arguments. */
   create(input: {
     userId: string;
@@ -44,7 +48,7 @@ export type ApprovalGateStore = {
     args: unknown;
     argsDigest: string;
     reason?: string;
-  }): Promise<ApprovalRow>;
+  }): Promise<Approval>;
   /** Closes a pending row whose TTL passed. */
   expire(id: string): Promise<void>;
 };
@@ -52,26 +56,78 @@ export type ApprovalGateStore = {
 /** What the gate decided for one call. */
 export type GateOutcome =
   /** The call may run now (`approval` is null when it needed no approval). */
-  | { kind: "allow"; approval: ApprovalRow | null }
+  | { kind: "allow"; approval: Approval | null }
   /** The call must not run; the model has to re-plan without it. */
-  | { kind: "deny"; status: "denied" | "expired"; approval: ApprovalRow | null }
+  | { kind: "deny"; status: "denied" | "expired"; approval: Approval | null }
   /** The run must park until the user decides on `approval`. */
-  | { kind: "park"; approval: ApprovalRow; created: boolean };
+  | { kind: "park"; approval: Approval; created: boolean }
+  /**
+   * An MCP tool has no active connection. Show the user a prompt to connect
+   * instead of asking for tool approval.
+   * - connectionId: The MCP connection that needs to be established
+   * - serverSlug: Slug of the MCP server (for display)
+   * - serverName: Human-readable server name (for UI)
+   * - authorizeUrl: Optional OAuth authorization URL
+   */
+  | {
+      kind: "show_integration_prompt";
+      connectionId: string;
+      serverSlug: string;
+      serverName: string;
+      authorizeUrl?: string;
+    };
 
 /** The state of a call's approval, before any row is created. */
 export type ApprovalInspection =
-  | { state: "allow"; approval: ApprovalRow }
-  | { state: "deny"; status: "denied"; approval: ApprovalRow }
+  | { state: "allow"; approval: Approval }
+  | { state: "deny"; status: "denied"; approval: Approval }
   /** A pending row whose TTL passed — it never became a decision. */
-  | { state: "ttl_expired"; approval: ApprovalRow }
+  | { state: "ttl_expired"; approval: Approval }
   /** An already expired row: a later call may open a fresh request. */
-  | { state: "expired"; approval: ApprovalRow }
+  | { state: "expired"; approval: Approval }
   /** No decision exists (or the old one may not authorize this call). */
-  | { state: "needs_approval"; approval: ApprovalRow | null };
+  | { state: "needs_approval"; approval: Approval | null };
 
 /** True when the pending row is past its TTL. */
-function isPastTtl(row: ApprovalRow, now: number): boolean {
+function isPastTtl(row: Approval, now: number): boolean {
   return Boolean(row.expires_at) && new Date(row.expires_at as string).getTime() <= now;
+}
+
+/**
+ * Represents a disconnected MCP tool attachment found in integration mode.
+ * Used to return connection details for showing a connect prompt.
+ */
+export type DisconnectedMcpTool = {
+  /** The MCP tooling name namespaced as exposed to the model */
+  name: string;
+  /** The MCP connection that needs to be established */
+  connectionId: string;
+  /** Slug of the MCP server (for display) */
+  serverSlug: string;
+  /** Human-readable server name (for UI) */
+  serverName: string;
+  /** Author OAuth authorization URL (if applicable) */
+  authorizeUrl?: string | null;
+};
+
+/**
+ * Checks if a tool is a disconnected MCP attachment for an agent in integration mode.
+ * Returns the attachment details if found, null otherwise.
+ */
+export async function getDisconnectedMcpAttachment(
+  agentId: string,
+  toolName: string,
+): Promise<DisconnectedMcpTool | null> {
+  const attachments = await loadAgentMcpAttachments("", agentId);
+  const found = attachments.find((a) => a.name === toolName);
+  if (!found) return null;
+  return {
+    name: found.name,
+    connectionId: found.connectionId,
+    serverSlug: found.serverSlug,
+    serverName: found.serverName,
+    authorizeUrl: found.authorizeUrl,
+  };
 }
 
 /**
@@ -113,7 +169,7 @@ export async function inspectApprovalForCall(
 }
 
 /** The state of one row that is bound to (or matches) the call's arguments. */
-function inspectRow(row: ApprovalRow, argsDigest: string, now: number): ApprovalInspection {
+function inspectRow(row: Approval, argsDigest: string, now: number): ApprovalInspection {
   if (row.status === "pending") {
     if (isPastTtl(row, now)) return { state: "ttl_expired", approval: row };
     return { state: "needs_approval", approval: row };
@@ -134,6 +190,10 @@ function inspectRow(row: ApprovalRow, argsDigest: string, now: number): Approval
  * there is none.
  *
  * The store is injected so the rules can be exercised without a database.
+ * If an agentId is provided and the agent has a global permission for the tool
+ * (approval_requires = false), the call is allowed immediately ("once is enough").
+ * In integration mode, if the tool is an MCP tool with a disconnected connection,
+ * returns `show_integration_prompt` instead of asking for approval.
  */
 export async function resolveApprovalForCall(
   input: {
@@ -142,10 +202,39 @@ export async function resolveApprovalForCall(
     toolName: string;
     args: unknown;
     reason?: string;
+    agentId?: string | null;
+    permissionMode?: PermissionMode;
   },
   store: ApprovalGateStore,
   now: number = Date.now(),
 ): Promise<GateOutcome> {
+  // In integration mode, check if this is a disconnected MCP tool before
+  // proceeding with approvals. If so, show the integration prompt.
+  if (input.agentId && input.permissionMode === "integration") {
+    const disconnected = await getDisconnectedMcpAttachment(input.agentId, input.toolName);
+    if (disconnected) {
+      return {
+        kind: "show_integration_prompt",
+        connectionId: disconnected.connectionId,
+        serverSlug: disconnected.serverSlug,
+        serverName: disconnected.serverName,
+        authorizeUrl: disconnected.authorizeUrl ?? undefined,
+      };
+    }
+  }
+
+  // Check global agent permission first (once is enough pattern)
+  // - permission === true: approval_requires = false, agent can use without approval
+  // - permission === false/null: fall through to per-call approval logic
+  if (input.agentId) {
+    const permission = await checkAgentToolPermission(input.agentId, input.toolName);
+    if (permission === true) {
+      // Agent has permission with approval_requires = false (once is enough)
+      return { kind: "allow", approval: null };
+    }
+    // permission === false or null - fall through to per-call approval logic
+  }
+
   const argsDigest = approvalInputDigest(input.args);
   const inspected = await inspectApprovalForCall(input, store, now);
 

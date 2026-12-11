@@ -419,7 +419,7 @@ async function main() {
     created_at: row.created_at,
     expires_at: row.expires_at,
     flagged: row.flagged,
-    flags: row.flags,
+    flags: row.flags ?? undefined,
   }));
   const gateStore: ApprovalGateStore = {
     findByDigest: async ({ runId, toolName, argsDigest }) =>

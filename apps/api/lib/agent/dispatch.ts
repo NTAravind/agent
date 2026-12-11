@@ -1,6 +1,12 @@
 export type RunDispatchKind = "group" | "group-member" | "supervisor" | "agent";
 
 /**
+ * Approval mode for run execution (Phase 4, Q3).
+ * Controls how sensitive tool calls are handled during execution.
+ */
+export type ApprovalMode = "gate" | "deny" | "queue";
+
+/**
  * Chooses the graph for a durable run.
  *
  * A group parent has a group id but no member agent. A group member turn also

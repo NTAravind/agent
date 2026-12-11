@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import type { ApprovalGateStore } from "@/lib/approval-gate";
 import { inMemoryToolEffectLedger } from "@/lib/approval-exec";
 import { makeToolNodes } from "@/lib/agent/graph";
+import type { RunContextRow } from "@/lib/agent/runs";
 import type { ApprovalBasis } from "@/lib/mcp/approval-default";
 import type { LoadedMcpTool, McpToolRuntime } from "@/lib/mcp/tools-loader";
 
@@ -72,6 +73,18 @@ function runtime(): McpToolRuntime {
   };
 }
 
+const mockLoadContext = (): RunContextRow =>
+  ({
+    id: RUN,
+    user_id: USER,
+    status: "in_progress",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    agent_id: "agent-1",
+    input: null,
+    last_error: null,
+  } as unknown as RunContextRow);
+
 function fixture(options: { approvalMode: "gate" | "deny" }) {
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   let created = 0;
@@ -95,6 +108,7 @@ function fixture(options: { approvalMode: "gate" | "deny" }) {
     gateStore,
     mcp: runtime(),
     effectLedger: () => inMemoryToolEffectLedger(),
+    loadContext: mockLoadContext(),
     consume: async () => true,
   });
   return {

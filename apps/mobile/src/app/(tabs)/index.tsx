@@ -1,460 +1,244 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState, useMemo } from 'react';
 import {
   FlatList,
-  Pressable,
   RefreshControl,
   StyleSheet,
   Text,
-  TextInput,
   View,
+  ActivityIndicator,
+  Pressable,
+  TextInput,
+  type ViewStyle,
 } from 'react-native';
 import { Spinner } from 'heroui-native';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useRouter, usePathname } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CalendarDays, Check, Clock, ListTodo, MapPin, Plus } from 'lucide-react-native';
-import { SymbolIcon } from '@/components/symbol-icon';
-import type { CalendarEvent, Task, TaskList } from '@agent/shared';
+import { Plus, LayoutDashboard, RefreshCw } from 'lucide-react-native';
 
 import { AppHeader, useHeaderInset } from '@/components/app-header';
 import { reportAppError } from '@/components/error-dialog-provider';
-import { HairlineDivider, InlineError, RoundButton, SectionLabel } from '@/components/design-system';
-import { TaskRow } from '@/components/task-row';
-import { colors, radius, shadow, space } from '@/theme';
+import { InlineError, RoundButton, PillButton, SectionLabel } from '@/components/design-system';
+import { DashboardGrid } from '@/components/dashboard-grid';
+import { colors, radius, space } from '@/theme';
 import {
-  endOfDayIso,
-  formatHeaderDate,
-  formatTime,
-  isPast,
-  isToday,
-  startOfDayIso,
-} from '@/lib/dates';
-import {
-  createTask,
-  createTaskList,
-  deleteTask,
-  fetchEvents,
-  fetchTaskLists,
-  fetchTasks,
-  updateTask,
-} from '@/lib/productivity';
+  listDashboards,
+  createDashboard,
+  fetchDashboard,
+  deleteDashboard,
+  restoreDashboardVersion,
+  listDashboardVersions,
+  type Dashboard,
+  type DashboardSummary,
+  type DashboardWidget,
+} from '@/lib/dashboards';
 
-/**
- * One row of the virtualized dashboard. Each task/event cell carries
- * first/last flags so it renders only its slice of the grouped card — the
- * geometry is identical to wrapping rows in `GroupedCard`, but the list
- * stays bounded however long the backlog grows.
- */
-type DashboardCell =
-  | { key: string; type: 'label'; text: string }
-  | { key: string; type: 'empty'; text: string; calendar?: boolean }
-  | {
-      key: string;
-      type: 'event';
-      event: CalendarEvent;
-      first: boolean;
-      last: boolean;
-    }
-  | {
-      key: string;
-      type: 'task';
-      task: Task;
-      variant: 'plain' | 'suggested';
-      first: boolean;
-      last: boolean;
-    };
-
-export default function TodayScreen() {
+export default function DashboardScreen() {
   const router = useRouter();
+  const pathname = usePathname();
   const insets = useSafeAreaInsets();
 
-  const [lists, setLists] = useState<TaskList[]>([]);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [events, setEvents] = useState<CalendarEvent[]>([]);
+  const [dashboardSummaries, setDashboardSummaries] = useState<DashboardSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newDashboardTitle, setNewDashboardTitle] = useState('');
 
-  const load = useCallback(async () => {
+  const headerInset = useHeaderInset();
+
+  const loadDashboards = useCallback(async () => {
     try {
-      const [taskLists, openTasks, todayEvents] = await Promise.all([
-        fetchTaskLists(),
-        fetchTasks({ status: 'open' }),
-        fetchEvents(startOfDayIso(), endOfDayIso()),
-      ]);
-      setLists(taskLists);
-      setTasks(openTasks);
-      setEvents(todayEvents);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : String(error));
+      setError(null);
+      const summaries = await listDashboards();
+      setDashboardSummaries(summaries);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
   }, []);
 
-  useFocusEffect(
-    useCallback(() => {
-      void load();
-    }, [load]),
-  );
+  useEffect(() => {
+    void loadDashboards();
+  }, [loadDashboards]);
 
-  const listNames = useMemo(
-    () => new Map(lists.map((list) => [list.id, list.name])),
-    [lists],
-  );
+  const handleCreateDashboard = async () => {
+    if (!newDashboardTitle.trim()) return;
 
-  const overdue = useMemo(
-    () =>
-      tasks
-        .filter((task) => task.dueAt && isPast(task.dueAt))
-        .sort((a, b) => (a.dueAt ?? '').localeCompare(b.dueAt ?? '')),
-    [tasks],
-  );
-
-  const dueToday = useMemo(
-    () =>
-      tasks.filter(
-        (task) => task.dueAt && isToday(task.dueAt) && !isPast(task.dueAt),
-      ),
-    [tasks],
-  );
-
-  const suggestions = useMemo(
-    () => tasks.filter((task) => task.createdBy === 'suggested'),
-    [tasks],
-  );
-
-  const upcoming = useMemo(
-    () =>
-      tasks
-        .filter((task) => !task.dueAt || !isToday(task.dueAt))
-        .filter((task) => !suggestions.some((s) => s.id === task.id))
-        .slice(0, 10),
-    [tasks, suggestions],
-  );
-
-  const handleToggle = useCallback(
-    async (task: Task) => {
-      const nextStatus = task.status === 'done' ? 'open' : 'done';
-      setTasks((current) =>
-        current.map((item) =>
-          item.id === task.id ? { ...item, status: nextStatus } : item,
-        ),
-      );
-      try {
-        await updateTask(task.id, { status: nextStatus });
-      } catch (error) {
-        reportAppError(error, { title: 'Could not update task' });
-        void load();
-      }
-    },
-    [load],
-  );
-
-  const handleAccept = useCallback(
-    async (task: Task) => {
-      try {
-        await updateTask(task.id, { status: 'open' });
-        setTasks((current) => current.filter((item) => item.id !== task.id));
-      } catch (error) {
-        reportAppError(error, { title: 'Could not accept task' });
-      }
-    },
-    [],
-  );
-
-  const handleDismiss = useCallback(
-    async (task: Task) => {
-      try {
-        await deleteTask(task.id);
-        setTasks((current) => current.filter((item) => item.id !== task.id));
-      } catch (error) {
-        reportAppError(error, { title: 'Could not dismiss task' });
-      }
-    },
-    [],
-  );
-
-  const handleQuickAdd = useCallback(async () => {
-    const title = draft.trim();
-    if (!title || saving) return;
-    setSaving(true);
-    setNotice(null);
     try {
-      let listId = lists[0]?.id;
-      if (!listId) {
-        const created = await createTaskList({ name: 'Inbox' });
-        setLists((current) => [...current, created]);
-        listId = created.id;
-      }
-      const task = await createTask({
-        listId,
-        title,
-        dueAt: new Date().toISOString(),
-        createdBy: 'user',
+      const dashboard = await createDashboard({
+        title: newDashboardTitle.trim(),
+        description: null,
       });
-      setTasks((current) => [task, ...current]);
-      setDraft('');
-    } catch (error) {
-      reportAppError(error, { title: 'Could not add task' });
-    } finally {
-      setSaving(false);
+      setDashboardSummaries((prev) => [dashboard, ...prev]);
+      setShowCreateModal(false);
+      setNewDashboardTitle('');
+    } catch (e) {
+      reportAppError(e, { title: 'Could not create dashboard' });
     }
-  }, [draft, lists, saving]);
+  };
 
-  const headerInset = useHeaderInset();
+  const handleOpenDashboard = (id: string) => {
+    router.push({ pathname: '/dashboards/[id]', params: { id } } as never);
+  };
 
-  // Flatten the dashboard into virtualizable cells: section labels, then
-  // individual rows with first/last flags for the card slices. Section
-  // spacing lives on the cells themselves (the content container no longer
-  // uses `gap`, which would space every row apart).
-  const dashboardCells = useMemo(() => {
-    const cells: DashboardCell[] = [];
-    const label = (text: string) =>
-      cells.push({ key: `label-${text}`, type: 'label', text });
-    const tasks = (section: string, rows: Task[], variant: 'plain' | 'suggested') =>
-      rows.forEach((task, index) =>
-        cells.push({
-          key: `${section}-${task.id}`,
-          type: 'task',
-          task,
-          variant,
-          first: index === 0,
-          last: index === rows.length - 1,
-        }),
-      );
+  const handleRefresh = () => {
+    setRefreshing(true);
+    void loadDashboards();
+  };
 
-    label('Schedule');
-    if (events.length === 0) {
-      cells.push({
-        key: 'schedule-empty',
-        type: 'empty',
-        text: 'Nothing scheduled today.',
-        calendar: true,
-      });
-    } else {
-      events.forEach((event, index) =>
-        cells.push({
-          key: `event-${event.id}-${event.startsAt}`,
-          type: 'event',
-          event,
-          first: index === 0,
-          last: index === events.length - 1,
-        }),
-      );
-    }
-
-    if (overdue.length > 0) {
-      label('Overdue');
-      tasks('overdue', overdue, 'plain');
-    }
-
-    label('Due today');
-    if (dueToday.length === 0) {
-      cells.push({ key: 'today-empty', type: 'empty', text: 'No tasks due today.' });
-    } else {
-      tasks('today', dueToday, 'plain');
-    }
-
-    if (suggestions.length > 0) {
-      label('Suggested');
-      tasks('suggested', suggestions, 'suggested');
-    }
-
-    if (upcoming.length > 0) {
-      label('Upcoming');
-      tasks('upcoming', upcoming, 'plain');
-    }
-
-    return cells;
-  }, [events, overdue, dueToday, suggestions, upcoming]);
+  const dashboardCount = dashboardSummaries.length;
 
   return (
     <View style={styles.screen}>
       <AppHeader
         center={
           <View style={styles.headerCenter}>
-            <Text style={styles.headerTitle}>Today</Text>
-            <Text style={styles.headerDate}>{formatHeaderDate()}</Text>
+            <Text style={styles.headerTitle}>Dashboards</Text>
+            {dashboardCount > 0 ? (
+              <Text style={styles.headerSubtitle}>{dashboardCount} {dashboardCount === 1 ? 'dashboard' : 'dashboards'}</Text>
+            ) : null}
           </View>
         }
         right={
           <RoundButton
-            icon={ListTodo}
-            onPress={() => router.push('/tasks')}
-            accessibilityLabel="Open all tasks"
+            icon={Plus}
+            onPress={() => setShowCreateModal(true)}
+            accessibilityLabel="Create new dashboard"
           />
         }
       />
 
-      <FlatList
-        data={loading ? [] : dashboardCells}
-        keyExtractor={(cell) => cell.key}
-        renderItem={({ item: cell }) => {
-          if (cell.type === 'label') {
-            return (
-              <View style={styles.sectionLabelCell}>
-                <SectionLabel text={cell.text} />
-              </View>
-            );
-          }
-
-          if (cell.type === 'empty') {
-            return (
-              <View style={styles.emptyCard}>
-                <Text style={styles.emptyText}>{cell.text}</Text>
-                {cell.calendar ? (
-                  <Pressable
-                    onPress={() => router.push('/calendar')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Open calendar"
-                    style={({ pressed }) => [
-                      styles.openCalendarPill,
-                      { opacity: pressed ? 0.6 : 1 },
-                    ]}
-                  >
-                    <Text style={styles.openCalendarText}>Open calendar</Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            );
-          }
-
-          if (cell.type === 'event') {
-            return (
-              <View
-                style={[
-                  styles.cardSlice,
-                  cell.first && styles.cardSliceTop,
-                  cell.last && styles.cardSliceBottom,
-                ]}
-              >
-                {!cell.first ? <HairlineDivider inset={72} /> : null}
-                <Pressable
-                  onPress={() => router.push('/calendar')}
-                  accessibilityRole="button"
-                  accessibilityLabel={`${cell.event.title} at ${formatTime(cell.event.startsAt)}`}
-                  style={({ pressed }) => [
-                    styles.eventRow,
-                    { opacity: pressed ? 0.6 : 1 },
-                  ]}
-                >
-                  <View style={styles.timeColumn}>
-                    <Text style={styles.eventTimeStart}>
-                      {formatTime(cell.event.startsAt)}
-                    </Text>
-                    <Text style={styles.eventTimeEnd}>
-                      {formatTime(cell.event.endsAt)}
-                    </Text>
-                  </View>
-                  <View style={styles.eventContent}>
-                    <Text numberOfLines={1} style={styles.eventTitle}>
-                      {cell.event.title}
-                    </Text>
-                    {cell.event.location ? (
-                      <View style={styles.locationRow}>
-                        <SymbolIcon icon={MapPin} size={14} color={colors.textSecondary} />
-                        <Text numberOfLines={1} style={styles.locationText}>
-                          {cell.event.location}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                </Pressable>
-              </View>
-            );
-          }
-
-          return (
-            <View
-              style={[
-                styles.cardSlice,
-                cell.first && styles.cardSliceTop,
-                cell.last && styles.cardSliceBottom,
+      <View style={[styles.content, { paddingTop: headerInset }]}>
+        {loading ? (
+          <View style={styles.center}>
+            <Spinner size="lg" color="default" />
+          </View>
+        ) : error ? (
+          <View style={styles.center}>
+            <InlineError message={error} onRetry={loadDashboards} />
+          </View>
+        ) : dashboardSummaries.length === 0 ? (
+          <View style={styles.emptyState}>
+            <LayoutDashboard size={64} color={colors.textSecondary} />
+            <Text style={styles.emptyTitle}>No dashboards yet</Text>
+            <Text style={styles.emptyText}>
+              Create your first dashboard to get started. Add widgets to display
+              data from connected services.
+            </Text>
+            <Pressable
+              onPress={() => setShowCreateModal(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Create first dashboard"
+              style={({ pressed }) => [
+                styles.createButton,
+                { opacity: pressed ? 0.8 : 1 },
               ]}
             >
-              {!cell.first ? <HairlineDivider inset={48} /> : null}
-              {cell.variant === 'suggested' ? (
-                <TaskRow
-                  task={cell.task}
-                  onToggle={(t) => void handleToggle(t)}
-                  onAccept={(t) => void handleAccept(t)}
-                  onDismiss={(t) => void handleDismiss(t)}
-                  listName={listNames.get(cell.task.listId)}
-                />
-              ) : (
-                <TaskRow
-                  task={cell.task}
-                  onToggle={(t) => void handleToggle(t)}
-                  listName={listNames.get(cell.task.listId)}
-                />
-              )}
-            </View>
-          );
-        }}
-        ListHeaderComponent={
-          <View style={styles.listHeaderGap}>
-            {/* Quick add pill */}
-            <View style={styles.quickAddRow}>
-              <SymbolIcon icon={Plus} size={18} color={colors.textSecondary} strokeWidth={1.75} />
-              <TextInput
-                style={styles.quickAddInput}
-                placeholder="Add a task for today…"
-                placeholderTextColor={colors.textSecondary}
-                value={draft}
-                onChangeText={setDraft}
-                onSubmitEditing={() => void handleQuickAdd()}
-                returnKeyType="done"
-              />
-              <Pressable
-                onPress={() => void handleQuickAdd()}
-                disabled={saving || !draft.trim()}
-                accessibilityRole="button"
-                accessibilityLabel="Add task"
-                hitSlop={6}
-                style={({ pressed }) => [
-                  styles.quickAddButton,
-                  { opacity: pressed ? 0.6 : draft.trim() ? 1 : 0.4 },
-                ]}
-              >
-                {saving ? (
-                  <Spinner size="sm" color="default" />
-                ) : (
-                  <SymbolIcon icon={Check} size={16} color={colors.onPrimary} strokeWidth={2.5} />
-                )}
-              </Pressable>
-            </View>
-
-            {notice ? <InlineError message={notice} onRetry={() => void load()} /> : null}
+              <Plus size={20} color={colors.onPrimary} strokeWidth={2.5} />
+              <Text style={styles.createButtonText}>Create dashboard</Text>
+            </Pressable>
           </View>
-        }
-        ListEmptyComponent={
-          loading ? (
-            <View style={[styles.center, styles.loadingCell]}>
-              <Spinner size="lg" color="default" />
-            </View>
-          ) : undefined
-        }
-        contentContainerStyle={{
-          paddingTop: headerInset,
-          paddingHorizontal: space.lg,
-          paddingBottom: insets.bottom + 100, // accommodate pill dock
-        }}
-        keyboardShouldPersistTaps="handled"
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => {
-              setRefreshing(true);
-              void load();
-            }}
-            tintColor={colors.textPrimary}
+        ) : (
+          <FlatList
+            data={dashboardSummaries}
+            keyExtractor={(item) => item.id}
+            renderItem={({ item: dashboard }) => (
+              <DashboardCard
+                dashboard={dashboard}
+                onPress={() => handleOpenDashboard(dashboard.id)}
+              />
+            )}
+            contentContainerStyle={{ gap: space.lg }}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={handleRefresh}
+                tintColor={colors.textPrimary}
+              />
+            }
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <Text style={styles.emptyText}>No dashboards found.</Text>
+              </View>
+            }
           />
-        }
-      />
+        )}
+      </View>
+
+      {/* Create Dashboard Modal */}
+      {showCreateModal ? (
+        <View style={styles.modalOverlay}>
+          <View style={styles.modal}>
+            <Text style={styles.modalTitle}>Create Dashboard</Text>
+            <Text style={styles.modalSubtitle}>
+              Give your dashboard a name to get started.
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder="Dashboard name"
+              value={newDashboardTitle}
+              onChangeText={setNewDashboardTitle}
+              onSubmitEditing={handleCreateDashboard}
+              autoCapitalize="sentences"
+              returnKeyType="done"
+            />
+            <View style={styles.modalActions}>
+              <PillButton
+                label="Cancel"
+                onPress={() => {
+                  setShowCreateModal(false);
+                  setNewDashboardTitle('');
+                }}
+                variant="secondary"
+              />
+              <PillButton
+                label="Create"
+                onPress={handleCreateDashboard}
+                disabled={!newDashboardTitle.trim()}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
     </View>
+  );
+}
+
+function DashboardCard({
+  dashboard,
+  onPress,
+}: {
+  dashboard: DashboardSummary;
+  onPress: () => void;
+}) {
+  // DashboardSummary doesn't include widgets; show placeholder or fetch separately
+  // For now, just show the title and description
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={dashboard.title}
+      style={({ pressed }) => [
+        styles.dashboardCard,
+        { opacity: pressed ? 0.8 : 1 },
+      ]}
+    >
+      <View style={styles.dashboardCardContent}>
+        <View style={styles.dashboardCardHeader}>
+          <Text style={styles.dashboardTitle}>{dashboard.title}</Text>
+          {dashboard.description ? (
+            <Text style={styles.dashboardDescription} numberOfLines={1}>
+              {dashboard.description}
+            </Text>
+          ) : null}
+        </View>
+        <View style={styles.dashboardFooter}>
+          <RefreshCw size={16} color={colors.textSecondary} strokeWidth={1.5} />
+        </View>
+      </View>
+    </Pressable>
   );
 }
 
@@ -465,6 +249,7 @@ const styles = StyleSheet.create({
   },
   headerCenter: {
     alignItems: 'center',
+    gap: 2,
   },
   headerTitle: {
     fontSize: 20,
@@ -472,134 +257,137 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.textPrimary,
   },
-  headerDate: {
+  headerSubtitle: {
     fontSize: 13,
     lineHeight: 18,
     color: colors.textSecondary,
-    marginTop: 1,
-    fontVariant: ['tabular-nums'],
   },
-  quickAddRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-    backgroundColor: colors.surface,
-    borderRadius: radius.pill,
-    paddingHorizontal: space.md,
-    paddingVertical: 10,
-  },
-  quickAddInput: {
+  content: {
     flex: 1,
-    fontSize: 16,
-    color: colors.textPrimary,
-  },
-  quickAddButton: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.pill,
-    backgroundColor: colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: space.lg,
+    paddingHorizontal: space.lg,
   },
   center: {
-    paddingVertical: 64,
     alignItems: 'center',
     justifyContent: 'center',
+    minHeight: 200,
   },
-  loadingCell: {
-    // Replaces the content container's old `gap` above the spinner.
-    marginTop: space.lg,
-  },
-  listHeaderGap: {
+  emptyState: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.xl,
     gap: space.lg,
   },
-  sectionLabelCell: {
-    // Section spacing from the section above. SectionLabel already adds its
-    // own 8pt marginBottom, so label→card is the 8pt the spec asks for.
-    marginTop: space.lg,
-  },
-  cardSlice: {
-    backgroundColor: colors.surface,
-    paddingHorizontal: space.lg,
-  },
-  cardSliceTop: {
-    borderTopLeftRadius: radius.card,
-    borderTopRightRadius: radius.card,
-  },
-  cardSliceBottom: {
-    borderBottomLeftRadius: radius.card,
-    borderBottomRightRadius: radius.card,
-  },
-  emptyCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.card,
-    paddingHorizontal: space.lg,
-    paddingVertical: space.lg,
-    alignItems: 'center',
-    gap: space.sm,
+  emptyTitle: {
+    fontSize: 20,
+    lineHeight: 26,
+    fontWeight: '600',
+    color: colors.textPrimary,
   },
   emptyText: {
     fontSize: 15,
     lineHeight: 20,
     color: colors.textSecondary,
+    textAlign: 'center',
+    maxWidth: 280,
   },
-  openCalendarPill: {
-    minHeight: 44,
-    justifyContent: 'center',
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-  },
-  openCalendarText: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: '500',
-    color: colors.textPrimary,
-  },
-  eventRow: {
+  createButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: space.md,
-    paddingHorizontal: space.lg,
+    gap: 8,
     paddingVertical: 12,
+    paddingHorizontal: space.lg,
+    backgroundColor: colors.primary,
+    borderRadius: radius.pill,
   },
-  timeColumn: {
-    width: 56,
-  },
-  eventTimeStart: {
-    fontSize: 15,
-    lineHeight: 20,
-    fontWeight: '600',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  eventTimeEnd: {
-    fontSize: 13,
-    lineHeight: 18,
-    color: colors.textSecondary,
-    fontVariant: ['tabular-nums'],
-  },
-  eventContent: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  eventTitle: {
+  createButtonText: {
     fontSize: 17,
     lineHeight: 22,
-    fontWeight: '500',
-    color: colors.textPrimary,
+    fontWeight: '600',
+    color: colors.onPrimary,
   },
-  locationRow: {
+  dashboardCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.card,
+    padding: space.lg,
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOpacity: 0.08,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+  },
+  dashboardCardContent: {
+    gap: space.sm,
+  },
+  dashboardCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+  },
+  dashboardTitle: {
+    fontSize: 18,
+    lineHeight: 24,
+    fontWeight: '600',
+    color: colors.textPrimary,
+    flex: 1,
+    marginRight: space.sm,
+  },
+  dashboardDescription: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.textSecondary,
+  },
+  dashboardFooter: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    justifyContent: 'space-between',
+    marginTop: 4,
   },
-  locationText: {
-    fontSize: 13,
-    lineHeight: 18,
+  widgetCount: {
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '500',
     color: colors.textSecondary,
-    flex: 1,
+  },
+  modalOverlay: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.lg,
+  },
+  modal: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.sheet,
+    padding: space.lg * 1.5,
+    maxWidth: 400,
+    width: '100%',
+    gap: space.md,
+  },
+  modalTitle: {
+    fontSize: 20,
+    lineHeight: 26,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
+  modalSubtitle: {
+    fontSize: 15,
+    lineHeight: 20,
+    color: colors.textSecondary,
+  },
+  modalInput: {
+    fontSize: 16,
+    lineHeight: 22,
+    paddingHorizontal: space.md,
+    paddingVertical: 12,
+    backgroundColor: colors.background,
+    borderRadius: radius.pill,
+    color: colors.textPrimary,
+    fontWeight: '500',
+  },
+  modalActions: {
+    flexDirection: 'row',
+    gap: space.sm,
+    marginTop: 8,
   },
 });

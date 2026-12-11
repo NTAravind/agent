@@ -283,7 +283,7 @@ export default function NotesScreen() {
         await saveNote(path, initial);
         setNewOpen(false);
         setNewTitle('');
-        router.push({ pathname: '/note', params: { path } });
+        router.push({ pathname: '/note', params: { path } } as never);
       } catch (error) {
         reportAppError(error, { title: 'Could not create note' });
       } finally {
@@ -308,7 +308,7 @@ export default function NotesScreen() {
         try {
           await saveNote(path, template);
           await load();
-          router.push({ pathname: '/note', params: { path } });
+          router.push({ pathname: '/note', params: { path } } as never);
         } catch {
           setNewTitle('Checklist');
           setNewOpen(true);
@@ -452,7 +452,7 @@ export default function NotesScreen() {
                 note={item}
                 content={noteContents[item.path]}
                 onPress={() =>
-                  router.push({ pathname: '/note', params: { path: item.path } })
+                  router.push({ pathname: '/note', params: { path: item.path } } as never)
                 }
                 onDelete={() => handleDelete(item)}
                 onDuplicate={() => void handleDuplicate(item)}
@@ -648,7 +648,7 @@ export default function NotesScreen() {
                 term={highlightTerm}
                 onPress={() => {
                   setSearchOpen(false);
-                  router.push({ pathname: '/note', params: { path: item.path } });
+                  router.push({ pathname: '/note', params: { path: item.path } } as never);
                 }}
               />
             )}

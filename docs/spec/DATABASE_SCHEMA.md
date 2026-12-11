@@ -23,8 +23,10 @@ create table messages (
   agent_id uuid,                   -- agent that authored the message, when applicable
   model text,                      -- registry id that produced it
   parts jsonb not null,            -- AI SDK UI message parts
+  run_id uuid references agent_runs(id) on delete set null, -- links task-mode/group transcript rows to runs (migration 0018)
   created_at timestamptz default now()
 );
+create index idx_messages_run_id on messages (run_id);
 create index on messages (thread_id, created_at);
 
 -- Memory
@@ -132,7 +134,14 @@ create table agent_runs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null,
   agent_id uuid, thread_id uuid,
+  group_id uuid references agent_groups(id) on delete set null,
   parent_run_id uuid references agent_runs(id),
+  routine_id uuid references routines(id) on delete set null,
+  work_task_id uuid references work_tasks(id) on delete set null, -- migration 0024 (nullable, indexed)
+  idempotency_key text,                        -- migration 0021; unique per user when present
+  thread_context jsonb not null default '{}'::jsonb, -- migration 0022; bounded pre-run thread snapshot
+  group_depth int not null default 0,          -- migration 0018
+  group_context jsonb not null default '{}'::jsonb, -- migration 0018
   goal text not null,
   status text default 'queued' check (status in
     ('queued','running','awaiting_approval','paused','succeeded','failed','cancelled')), -- 'paused' via migration 0014
@@ -141,6 +150,8 @@ create table agent_runs (
   tokens_used int default 0,
   created_at timestamptz default now(), finished_at timestamptz
 );
+create unique index on agent_runs (user_id, idempotency_key) where idempotency_key is not null;
+create index idx_agent_runs_work_task on agent_runs (work_task_id, created_at) where work_task_id is not null;
 create table run_events (
   id bigint generated always as identity primary key,
   run_id uuid not null references agent_runs(id) on delete cascade,
@@ -155,9 +166,22 @@ create table approvals (
   run_id uuid not null references agent_runs(id) on delete cascade,
   user_id uuid not null,
   tool_name text, args jsonb, reason text,
+  -- exact-call binding (migration 0026): canonical SHA-256 of args; consumed_at marks single execution
+  args_digest text,
+  consumed_at timestamptz,
+  -- batch approvals (migration 0028): one round shares batch_id
+  batch_id uuid,
+  -- safeguard/verifier flags (migrations 0029/0030): typed flags drive decisions; legacy reason marker still read
+  flagged boolean not null default false,
+  flags jsonb not null default '[]'::jsonb,
   status text default 'pending' check (status in ('pending','approved','denied','expired')),
   decided_at timestamptz, expires_at timestamptz
 );
+create index idx_approvals_run_tool_digest on approvals (run_id, tool_name, args_digest);
+create unique index idx_approvals_pending_unique on approvals (run_id, tool_name, args_digest)
+  where status = 'pending' and args_digest is not null;
+create index idx_approvals_batch on approvals (batch_id);
+-- approval execution idempotency ledger exists in migrations for exactly-once side effects.
 
 -- Canvas
 create table canvases (
@@ -171,7 +195,7 @@ create table canvases (
   created_at timestamptz default now(), updated_at timestamptz default now()
 );
 
--- Persistent dashboards (Phase 13): separate workspaces, widget rows and immutable revisions.
+-- Persistent dashboards (Phase 13): separate user-owned dashboard workspaces (distinct from Phase 5A task workspace files), widget rows and immutable revisions.
 create table dashboards (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -372,6 +396,121 @@ create table reminder_log (
 );
 ```
 
+
+## Work tasks (Phase 2+)
+
+Durable goal records behind runs. A work task is the goal/brief/plan/status/result; `agent_runs` rows are execution attempts (`agent_runs.work_task_id`).
+
+```sql
+create table work_tasks (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  agent_id uuid references agents(id) on delete set null,      -- deleting a Bot keeps history
+  root_task_id uuid references work_tasks(id) on delete set null, -- denormalized root (NULL = root)
+  parent_task_id uuid references work_tasks(id) on delete set null,
+  stage smallint not null default 0 check (stage >= 0),
+  depends_on uuid[] not null default '{}'::uuid[],
+  idempotency_key text,                 -- sha256(user|agent|thread|client_request_id), unique per user when present
+  conversation_id uuid references threads(id) on delete set null,
+  routine_id uuid references routines(id) on delete set null,
+  objective text not null,
+  brief jsonb not null default '{}'::jsonb,
+  plan jsonb not null default '[]'::jsonb,
+  status text not null default 'pending'
+    check (status in ('pending','running','awaiting_approval','awaiting_review','completed','failed','cancelled','skipped')),
+  result jsonb,
+  completion_criteria jsonb not null default '{}'::jsonb,
+  revision_count int not null default 0 check (revision_count >= 0),
+  started_at timestamptz,
+  finished_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index idx_work_tasks_user_status_updated on work_tasks (user_id, status, updated_at desc);
+create index idx_work_tasks_agent_live on work_tasks (agent_id, status)
+  where agent_id is not null and status in ('pending','running','awaiting_approval','awaiting_review');
+create index idx_work_tasks_parent on work_tasks (parent_task_id) where parent_task_id is not null;
+create index idx_work_tasks_root on work_tasks (root_task_id) where root_task_id is not null;
+create index idx_work_tasks_stage on work_tasks (parent_task_id, stage) where parent_task_id is not null;
+create index idx_work_tasks_depends_on on work_tasks using gin (depends_on);
+create index idx_work_tasks_conversation on work_tasks (conversation_id) where conversation_id is not null;
+create index idx_work_tasks_routine on work_tasks (routine_id) where routine_id is not null;
+create index idx_work_tasks_routine_created on work_tasks (routine_id, created_at desc) where routine_id is not null;
+create unique index idx_work_tasks_idempotency on work_tasks (user_id, idempotency_key) where idempotency_key is not null;
+-- RLS: select-own only; INSERT/UPDATE/DELETE revoked from authenticated/anon (server/service-role writes).
+```
+
+## Workspace files (Phase 5A)
+
+Private Supabase Storage bucket `workspace` + metadata rows. Paths are server-derived: `{user_id}/{root_id}/.temp/<relative>` or `.../artifacts/<relative>`.
+
+```sql
+-- storage bucket: workspace (private)
+-- storage.objects policy: select only when bucket_id='workspace' and owner folder == auth.uid()
+
+create table workspace_files (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  path text not null,
+  created_by_agent uuid references agents(id) on delete set null,
+  work_task_id uuid references work_tasks(id) on delete set null,
+  group_run_id uuid references agent_runs(id) on delete set null,
+  run_id uuid references agent_runs(id) on delete set null,
+  mime text not null default 'text/plain',
+  size bigint not null default 0 check (size >= 0),
+  content_hash text not null default '',
+  status text not null default 'temp'
+    check (status in ('temp','pending_review','kept','discarded')),
+  description text,
+  source text not null default 'agent'
+    check (source in ('agent','user_upload','system')),
+  deliverable boolean not null default false,
+  review_batch_id uuid,
+  expires_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint workspace_files_path_unique unique (user_id, path)
+);
+create index idx_workspace_files_root on workspace_files (user_id, group_run_id, work_task_id);
+create index idx_workspace_files_run on workspace_files (run_id) where run_id is not null;
+create index idx_workspace_files_expiry on workspace_files (expires_at) where status = 'temp';
+create index idx_workspace_files_status on workspace_files (user_id, status);
+-- RLS: select-own only; INSERT/UPDATE/DELETE revoked from authenticated/anon (server/service-role writes).
+```
+
+## Approvals & permissions (additions)
+
+```sql
+-- Ordinary-chat MCP approval grants (migration 0020): one signed inline approval -> one atomic execution.
+create table chat_approval_grants (
+  id uuid primary key default gen_random_uuid(),
+  tool_call_id text not null unique,
+  user_id uuid not null,
+  thread_id uuid not null references threads(id) on delete cascade,
+  agent_id uuid references agents(id) on delete set null,
+  connection_id uuid references user_mcp_connections(id) on delete set null,
+  tool_name text not null,
+  input_digest text not null,
+  status text not null default 'pending' check (status in ('pending','denied','expired','consumed')),
+  expires_at timestamptz not null,
+  decided_at timestamptz,
+  consumed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+-- Persistent native-tool permissions (migration 0035): "once is enough" for agent native tools.
+create table agent_tool_permissions (
+  id uuid primary key default gen_random_uuid(),
+  agent_id uuid not null references agents(id) on delete cascade,
+  tool_name text not null,
+  approval_requires boolean not null default true,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now(),
+  unique (agent_id, tool_name)
+);
+```
+
+Notes: durable approvals also use an execution idempotency ledger (migration-era addition) so approved side effects are not replayed on retries. `approvals.flags` is typed JSON (`[{code: ...}]`); legacy reason markers are still read for old rows.
 ## Routines (Phase 10)
 
 A routine is a scheduled prompt bound to an agent and a thread. The model proposes a
@@ -529,6 +668,79 @@ conversation a task continues (`{ "turns": [{ "role", "text" }] }`).
 
 ## Search function (hybrid)
 Expose an RPC `search_notes(query_embedding, query_text, k)` that combines cosine distance on `note_chunks.embedding` with `ts_rank` on `tsv` (reciprocal-rank fusion) and returns chunk, note path, heading, score.
+
+## Worker jobs table (Phase 0 - Inngest removal)
+
+Durable job table for the self-hosted Postgres-driven worker. Replaces Inngest with NOTIFY/LISTEN
+wake-up pattern and 60s safety poll fallback.
+
+```sql
+create table jobs (
+  id uuid primary key default gen_random_uuid(),
+  type text not null check (type in (
+    'agent_run',           -- Execute agent run (agentRunRequested event)
+    'approval_resume',     -- Resume after approval (approvalDecided event)
+    'run_resume',          -- Resume suspended run (runResumed event)
+    'chat_completed',      -- Post-chat processing (chatCompleted event)
+    'vault_changed',       -- Vault sync trigger (vaultChanged event)
+    'dashboard_refresh',   -- Dashboard widget refresh (dashboardRefreshRequested event)
+    'routine_tick',        -- Routine scheduling (routineTick cron)
+    'reminder_tick',       -- Reminder delivery (reminderTick cron)
+    'approval_sweep'       -- Expired approval sweep (approvalSweep cron)
+  )),
+  payload jsonb not null default '{}'::jsonb,
+  user_id uuid references auth.users(id) on delete cascade,
+  status text not null default 'pending' 
+    check (status in ('pending', 'running', 'completed', 'failed', 'cancelled')),
+  run_at timestamptz not null,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now(),
+  attempt_count int not null default 0,
+  max_attempts int not null default 3,
+  last_error text,
+  -- Idempotency key for deduplication; unique constraint enforces single execution
+  unique_key text unique,
+  -- Last job's run_at + interval for worker sleep calculation
+  next_wake_at timestamptz,
+  -- Reference to the run if this job was triggered by one
+  run_id uuid references agent_runs(id) on delete set null
+);
+
+-- Index for worker efficiency: drain due jobs by status
+create index idx_jobs_status_run_at on jobs (status, run_at);
+
+-- Index for worker to sleep until nextWakeAt
+create index idx_jobs_next_wake_at on jobs (next_wake_at);
+
+-- Index for job type lookups
+create index idx_jobs_type_status_run_at on jobs (type, status, run_at);
+
+-- Index for run lookup (cancel all jobs for a run)
+create index idx_jobs_run_id on jobs (run_id) where run_id is not null;
+
+-- Index for user-specific job queries
+create index idx_jobs_user_status on jobs (user_id, status);
+
+-- Index for idempotency
+create index idx_jobs_unique_key on jobs (unique_key);
+```
+
+**Worker architecture:** The `apps/api/lib/worker.ts` process:
+1. LISTENs on `jobs_wake` notifications from triggers (or falls back to 60s polling)
+2. Drains due jobs: `SELECT ... WHERE status='pending' AND run_at <= now()`
+3. Claims job: `UPDATE jobs SET status='running' WHERE id=... AND status='pending'`
+4. Dispatches to handler based on `type`
+5. Updates status to `completed` or `failed`
+6. Calculates `next_wake_at` from remaining pending jobs
+7. Sleeps until `next_wake_at` or 60s for safety
+
+**Idempotency keys:** Each job type uses a unique key pattern:
+- `agent_run`: `routine_id:scheduled_for` 
+- `approval_resume`: `approval_id`
+- `run_resume`: `run_id`
+- `chat_completed`: `run_id:timestamp`
+- `vault_changed`: `user_id:ref_hash`
+- `dashboard_refresh`: `dashboard_id:refresh_run_id`
 
 ## LangGraph tables
 Created by the checkpointer's `setup()` on the same database; don't hand-write them.

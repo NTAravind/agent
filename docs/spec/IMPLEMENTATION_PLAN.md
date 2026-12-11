@@ -6,6 +6,7 @@ Build vertical slices. Each phase ends in something you can use. Estimates assum
 - [x] Monorepo (`apps/api` Next.js, `apps/mobile` Expo, `packages/shared` zod schemas)
 - [x] Supabase project provisioned; GitHub OAuth was previously used for app sign-in and can now be disabled
 - [x] Switch app sign-in to email/password, remove GitHub from sign-in, remove `ALLOWED_USER_ID` API authorization, and enforce one account in code and a Supabase migration.
+- [x] Apply `db/migrations/0036_worker_jobs.sql` for jobs table schema (self-hosted worker foundation)
 - [ ] Apply `db/migrations/20261122132549_single_account_auth.sql` after confirming the project has no duplicate Auth users.
 - [x] use shadcn ui for ui in next js project 
 - [x] Vercel deploy, env vars, Inngest app connected
@@ -244,6 +245,15 @@ canvases via the API and they appear in the Canvas tab.
 ## Phase 12: Extras (as wanted)
 Website monitors → image generation (verify free) → voice (device APIs) → code sandbox → X data (paid).
 - [x] Agent run outcome alerts through Expo push for top-level task completion/failure, including approval/resume flows; nested runs suppressed and routine-specific alerts retained.
+
+## Phase 14: Work tasks, workspace, and bot read models (backend slices implemented)
+- [x] Durable `work_tasks` table + service/store (`db/migrations/0023_work_tasks.sql`, `0024_agent_runs_work_task_id.sql`, `0032_routines_work_task.sql`) with status writer/reconciler (`lib/work-tasks/status.ts`, `run-sync.ts`); runs may link via `agent_runs.work_task_id`.
+- [x] Routine fires create the work task first (idempotent by routine occurrence client request id), then create/dispatch the linked run. Background-run tool start (`start_background_run`) creates/reuses task+run and dispatches Inngest; delegated children cannot start background work.
+- [x] Approval hardening: exact-call digest binding (`args_digest`) + consumed execution (`consumed_at`) and idempotency ledger (`0026`), batch approvals (`0028`) with typed/legacy flags (`0029`/`0030`), batch decision route (`/api/approvals/batch/:batchId`) and inbox grouping (`/api/approvals/inbox`).
+- [x] Workspace (feature-flagged): private `workspace` bucket + `workspace_files` rows (`0034`), server-resolved `ws_write/ws_read/ws_list` tools, run-end Review Files batch approvals (`workspace_keep_file`), and user file routes (`/api/workspace/files*`) with disabled/404/413/415 handling.
+- [x] Bot-centric read APIs: `/api/agents/:id/overview`, `/api/work-tasks`, `/api/work-tasks/:id`, approvals inbox grouping; all owner-scoped.
+- [ ] UI for Bot overview/tasks/files/approval inbox batch cards and Review Files remains to be built/verified as a product slice.
+**Done when:** backend can create/track work tasks, park/decide batch approvals safely, store/review workspace files, and serve owner-scoped Bot/task/file/approval read models; mobile/web UI consumes them.
 
 ## Phase 13: Universal visual output — dashboards and chat canvases
 

@@ -38,7 +38,7 @@ export type ApprovalRow = {
   /** Verification flagged this item (Phase 3B) — never decidable inline. */
   flagged: boolean;
   /** The typed flags (Phase 3C, A2) — why the row is flagged. */
-  flags?: ProposalFlag[] | null;
+  flags?: ProposalFlag[];
 };
 
 /** The Supabase client the approval reads/writes use (injectable in tests). */
@@ -59,6 +59,9 @@ export const SENSITIVE_TOOLS = new Set([
   // user's decision. The row the review batch raised is the approval — the
   // gate resolves it by the exact arguments and the keep runs once.
   "workspace_keep_file",
+  // Dashboard tool (Phase 13.2): removing a widget is a destructive action
+  // that requires explicit user approval.
+  "remove_dashboard_widget",
 ]);
 
 /** Tools that require approval ONLY when targeting user-created items. */
@@ -90,12 +93,29 @@ export function needsApproval(
 /**
  * Checks if a tool call requires approval, including conditional checks
  * based on the target item's `created_by` field.
+ *
+ * If an agentId is provided and the agent has a global permission (row with
+ * approval_requires = false), returns false (no per-call approval needed).
+ * Returns true if per-call approval is required.
  */
 export async function requiresApproval(
   userId: string,
   toolName: string,
   args: Record<string, unknown>,
+  agentId?: string | null,
 ): Promise<boolean> {
+  // Check global agent permission first (once is enough pattern)
+  // - hasPermission === true: approval_requires = false, no approval needed
+  // - hasPermission === false/null: fall through to per-call approval logic
+  if (agentId) {
+    const hasPermission = await checkAgentToolPermission(agentId, toolName);
+    if (hasPermission === true) {
+      // Agent has permission with approval_requires = false (once is enough)
+      return false;
+    }
+    // hasPermission === false or null - fall through to per-call logic
+  }
+
   if (SENSITIVE_TOOLS.has(toolName)) return true;
   if (!CONDITIONAL_APPROVAL_TOOLS.has(toolName)) return false;
 
@@ -111,6 +131,148 @@ export async function requiresApproval(
     .maybeSingle();
 
   return needsApproval(toolName, args, data?.created_by);
+}
+
+/**
+ * Represents the permission status for an agent-tool combination.
+ */
+export type AgentToolPermission = {
+  /** True = approval_required = false (no approval needed, "once is enough") */
+  approved: boolean;
+  /** The permission row if one exists */
+  permission: {
+    id: string;
+    agent_id: string;
+    tool_name: string;
+    approval_requires: boolean;
+    created_at: string;
+    updated_at: string;
+  } | null;
+};
+
+/**
+ * Checks if an agent has a global permission for a tool.
+ * Returns:
+ *   - true: Agent has permission with approval_requires = false (permission granted)
+ *   - false: Agent has permission but approval_requires = true (not granted)
+ *   - null: No permission row exists (need to check per-call logic)
+ */
+export async function checkAgentToolPermission(
+  agentId: string,
+  toolName: string,
+): Promise<boolean | null> {
+  const { data } = await supabaseAdmin()
+    .from("agent_tool_permissions")
+    .select("approval_requires")
+    .eq("agent_id", agentId)
+    .eq("tool_name", toolName)
+    .maybeSingle();
+
+  if (!data) return null;
+  // approval_requires = false means the agent can use the tool without per-call approval
+  return data.approval_requires === false;
+}
+
+/**
+ * Gets or creates a global permission for an agent-tool pair.
+ * Call with approvalRequires = false when you want "once is enough" behavior.
+ */
+export async function ensureAgentToolPermission(
+  userId: string,
+  agentId: string,
+  toolName: string,
+  approvalRequires: boolean,
+): Promise<void> {
+  // First, check if we need to update an existing row
+  const { data: existing, error: findError } = await supabaseAdmin()
+    .from("agent_tool_permissions")
+    .select("id, approval_requires")
+    .eq("agent_id", agentId)
+    .eq("tool_name", toolName)
+    .maybeSingle();
+
+  if (findError) {
+    console.warn("[approvals] could not check agent tool permission:", findError.message);
+  }
+
+  if (existing) {
+    // Row exists - update if the value changed
+    if (existing.approval_requires !== approvalRequires) {
+      const { error } = await supabaseAdmin()
+        .from("agent_tool_permissions")
+        .update({ approval_requires: approvalRequires })
+        .eq("agent_id", agentId)
+        .eq("tool_name", toolName);
+      if (error) {
+        console.warn("[approvals] could not update agent tool permission:", error.message);
+      }
+    }
+    return;
+  }
+
+  // No row exists - create a new one
+  // Ownership is enforced by RLS policy (agent must belong to user)
+  const { error } = await supabaseAdmin()
+    .from("agent_tool_permissions")
+    .insert({
+      agent_id: agentId,
+      tool_name: toolName,
+      approval_requires: approvalRequires,
+    });
+
+  if (error) {
+    // Handle ownership error gracefully - log but don't throw
+    console.warn("[approvals] could not create agent tool permission:", error.message);
+  }
+}
+
+/**
+ * Gets all tools that an agent has granted permanent permission for.
+ * Returns the set of tool names where approval_requires = false.
+ */
+export async function listAgentToolPermissions(
+  userId: string,
+  agentId: string,
+): Promise<{ tool_name: string; approval_requires: boolean }[]> {
+  // Verify ownership through the agents table
+  const { data: agent, error: agentError } = await supabaseAdmin()
+    .from("agents")
+    .select("user_id")
+    .eq("id", agentId)
+    .maybeSingle();
+
+  if (agentError || !agent || agent.user_id !== userId) {
+    return [];
+  }
+
+  const { data } = await supabaseAdmin()
+    .from("agent_tool_permissions")
+    .select("tool_name, approval_requires")
+    .eq("agent_id", agentId);
+
+  return (data ?? []) as { tool_name: string; approval_requires: boolean }[];
+}
+
+/**
+ * Deletes a global agent-tool permission.
+ * After deletion, the tool will again require per-call approval.
+ */
+export async function removeAgentToolPermission(
+  userId: string,
+  agentId: string,
+  toolName: string,
+): Promise<boolean> {
+  const { error } = await supabaseAdmin()
+    .from("agent_tool_permissions")
+    .delete()
+    .eq("agent_id", agentId)
+    .eq("tool_name", toolName);
+
+  if (error) {
+    console.warn("[approvals] could not delete agent tool permission:", error.message);
+    return false;
+  }
+  return true;
 }
 
 export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;

@@ -1,5 +1,4 @@
-import { inngest } from "@/lib/inngest/client";
-import { approvalDecided } from "@/lib/inngest/events";
+import { enqueueApprovalResume } from "@/lib/jobs";
 import {
   summarizeBatch,
   supabaseApprovalBatchStore,
@@ -108,14 +107,12 @@ async function sendResumeDefault(input: {
   approvalId: string;
   decision: "approve" | "deny";
 }): Promise<void> {
-  await inngest.send(
-    approvalDecided.create({
-      approvalId: input.approvalId,
-      runId: input.runId,
-      userId: input.userId,
-      decision: input.decision,
-    }),
-  );
+  await enqueueApprovalResume({
+    approvalId: input.approvalId,
+    runId: input.runId,
+    userId: input.userId,
+    decision: input.decision,
+  });
 }
 
 /**

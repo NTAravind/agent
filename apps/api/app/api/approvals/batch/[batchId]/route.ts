@@ -1,8 +1,7 @@
 import { requireUser, toErrorResponse } from "@/lib/auth";
 import { buildBatchView, decideBatchApprovals, type BatchDecision } from "@/lib/agent/approval-batch";
 import { listBatchApprovals } from "@/lib/approvals";
-import { inngest } from "@/lib/inngest/client";
-import { approvalDecided } from "@/lib/inngest/events";
+import { enqueueApprovalResume } from "@/lib/jobs";
 import { updateRun } from "@/lib/agent/runs";
 
 /**
@@ -151,14 +150,12 @@ export async function POST(
     if (outcome.resume) {
       await updateRun(outcome.runId, { status: "running" });
       const first = outcome.items.find((item) => item.status === "approved") ?? outcome.items[0];
-      await inngest.send(
-        approvalDecided.create({
-          approvalId: first.id,
-          runId: outcome.runId,
-          userId: user.id,
-          decision: first.status === "approved" ? "approve" : "deny",
-        }),
-      );
+      await enqueueApprovalResume({
+        approvalId: first.id,
+        runId: outcome.runId,
+        userId: user.id,
+        decision: first.status === "approved" ? "approve" : "deny",
+      });
     }
 
     return Response.json({

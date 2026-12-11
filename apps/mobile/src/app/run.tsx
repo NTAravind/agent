@@ -287,7 +287,7 @@ export default function RunScreen() {
                   <View key={child.id}>
                     {index > 0 && <HairlineDivider inset={56} />}
                     <Pressable
-                      onPress={() => router.push({ pathname: '/run', params: { id: child.id } })}
+                      onPress={() => router.push({ pathname: '/run', params: { id: child.id } } as never)}
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',

@@ -4,7 +4,7 @@ import type {
   Dashboard,
   DashboardCreate,
   DashboardSummary,
-  DashboardUpdate,
+  DashboardApiUpdate,
   DashboardVersion,
   DashboardWidget,
 } from "@agent/shared";
@@ -193,7 +193,7 @@ export async function createDashboard(userId: string, input: DashboardCreate): P
 export async function updateDashboard(
   userId: string,
   dashboardId: string,
-  input: DashboardUpdate,
+  input: DashboardApiUpdate,
 ): Promise<Dashboard | null> {
   await assertAgentOwned(userId, input.createdByAgentId);
   const existing = await getDashboard(userId, dashboardId);
@@ -277,5 +277,388 @@ export async function restoreDashboardVersion(
     layout: snapshot.layout,
     widgets: snapshot.widgets,
   });
+}
+
+// --- Widget operations (Phase 13.2) ------------------------------------------
+
+/**
+ * Adds a widget to a dashboard without replacing existing widgets.
+ * Used by the add_dashboard_widget tool.
+ */
+export async function addWidgetToDashboard(
+  userId: string,
+  dashboardId: string,
+  widget: DashboardWidget,
+  agentId: string | null | undefined,
+): Promise<{ widgetId: string; dashboard: Dashboard }> {
+  // Verify dashboard ownership
+  const { data: dashboardRow, error: dashError } = await supabaseAdmin()
+    .from("dashboards")
+    .select("id,version,layout")
+    .eq("id", dashboardId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (dashError || !dashboardRow) throw new Error("Dashboard not found.");
+
+  // Verify agent ownership if provided
+  if (agentId) {
+    const { data: agent, error: agentError } = await supabaseAdmin()
+      .from("agents")
+      .select("id")
+      .eq("id", agentId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (agentError || !agent) throw new Error("Invalid dashboard agent.");
+  }
+
+  const now = new Date().toISOString();
+  const widgetId = widget.id ?? randomUUID();
+  const nextVersion = Number(dashboardRow.version) + 1;
+
+  // Insert the new widget
+  const { error: insertError } = await supabaseAdmin().from("dashboard_widgets").insert({
+    id: widgetId,
+    dashboard_id: dashboardId,
+    type: widget.type,
+    title: widget.title,
+    config: widget.config,
+    data_source: widget.dataSource ?? null,
+    position: widget.position,
+    size: widget.size,
+    created_at: now,
+    updated_at: now,
+  });
+  if (insertError) throw new Error(`Could not add widget: ${insertError.message}`);
+
+  // Increment dashboard version
+  const { error: versionError } = await supabaseAdmin()
+    .from("dashboards")
+    .update({ version: nextVersion, updated_at: now })
+    .eq("id", dashboardId);
+  if (versionError) throw new Error(`Could not update dashboard version: ${versionError.message}`);
+
+  // Return updated dashboard
+  const dashboard = await getDashboard(userId, dashboardId);
+  if (!dashboard) throw new Error("Dashboard not found after widget add.");
+  return { widgetId, dashboard };
+}
+
+/**
+ * Updates an existing widget in a dashboard.
+ * Used by the update_dashboard_widget tool.
+ */
+export async function updateDashboardWidget(
+  userId: string,
+  dashboardId: string,
+  widgetId: string,
+  widget: Partial<DashboardWidget>,
+  agentId: string | null | undefined,
+): Promise<{ widgetId: string; dashboard: Dashboard }> {
+  // Verify dashboard ownership and widget existence
+  const { data: dashboardRow, error: dashError } = await supabaseAdmin()
+    .from("dashboards")
+    .select("id,version")
+    .eq("id", dashboardId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (dashError || !dashboardRow) throw new Error("Dashboard not found.");
+
+  // Verify widget belongs to this dashboard
+  const { data: existingWidget, error: widgetError } = await supabaseAdmin()
+    .from("dashboard_widgets")
+    .select("id")
+    .eq("id", widgetId)
+    .eq("dashboard_id", dashboardId)
+    .maybeSingle();
+  if (widgetError || !existingWidget) throw new Error("Widget not found.");
+
+  // Verify agent ownership if provided
+  if (agentId) {
+    const { data: agent, error: agentError } = await supabaseAdmin()
+      .from("agents")
+      .select("id")
+      .eq("id", agentId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (agentError || !agent) throw new Error("Invalid dashboard agent.");
+  }
+
+  const now = new Date().toISOString();
+  const nextVersion = Number(dashboardRow.version) + 1;
+
+  // Build update object - preserve existing values for unspecified fields
+  const updateObj: Record<string, unknown> = {};
+  if (widget.type !== undefined) updateObj.type = widget.type;
+  if (widget.title !== undefined) updateObj.title = widget.title;
+  if (widget.config !== undefined) updateObj.config = widget.config;
+  if (widget.dataSource !== undefined) updateObj.data_source = widget.dataSource ?? null;
+  if (widget.position !== undefined) updateObj.position = widget.position;
+  if (widget.size !== undefined) updateObj.size = widget.size;
+  updateObj.updated_at = now;
+
+  const { error: updateError } = await supabaseAdmin()
+    .from("dashboard_widgets")
+    .update(updateObj)
+    .eq("id", widgetId)
+    .eq("dashboard_id", dashboardId);
+  if (updateError) throw new Error(`Could not update widget: ${updateError.message}`);
+
+  // Increment dashboard version
+  await supabaseAdmin()
+    .from("dashboards")
+    .update({ version: nextVersion })
+    .eq("id", dashboardId);
+
+  // Return updated dashboard
+  const dashboard = await getDashboard(userId, dashboardId);
+  if (!dashboard) throw new Error("Dashboard not found after widget update.");
+  return { widgetId, dashboard };
+}
+
+/**
+ * Removes a widget from a dashboard.
+ * Used by the remove_dashboard_widget tool (requires approval).
+ */
+export async function removeDashboardWidget(
+  userId: string,
+  dashboardId: string,
+  widgetId: string,
+  agentId: string | null | undefined,
+): Promise<{ widgetId: string; dashboard: Dashboard }> {
+  // Verify dashboard ownership
+  const { data: dashboardRow, error: dashError } = await supabaseAdmin()
+    .from("dashboards")
+    .select("id,version")
+    .eq("id", dashboardId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (dashError || !dashboardRow) throw new Error("Dashboard not found.");
+
+  // Verify widget belongs to this dashboard
+  const { data: widget, error: widgetError } = await supabaseAdmin()
+    .from("dashboard_widgets")
+    .select("id")
+    .eq("id", widgetId)
+    .eq("dashboard_id", dashboardId)
+    .maybeSingle();
+  if (widgetError || !widget) throw new Error("Widget not found.");
+
+  // Verify agent ownership if provided
+  if (agentId) {
+    const { data: agent, error: agentError } = await supabaseAdmin()
+      .from("agents")
+      .select("id")
+      .eq("id", agentId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (agentError || !agent) throw new Error("Invalid dashboard agent.");
+  }
+
+  const now = new Date().toISOString();
+  const nextVersion = Number(dashboardRow.version) + 1;
+
+  // Delete the widget
+  const { error: deleteError } = await supabaseAdmin()
+    .from("dashboard_widgets")
+    .delete()
+    .eq("id", widgetId)
+    .eq("dashboard_id", dashboardId);
+  if (deleteError) throw new Error(`Could not delete widget: ${deleteError.message}`);
+
+  // Increment dashboard version
+  await supabaseAdmin()
+    .from("dashboards")
+    .update({ version: nextVersion })
+    .eq("id", dashboardId);
+
+  // Return updated dashboard
+  const dashboard = await getDashboard(userId, dashboardId);
+  if (!dashboard) throw new Error("Dashboard not found after widget deletion.");
+  return { widgetId, dashboard };
+}
+
+// --- Dashboard refresh tracking (Phase 13.2) ------------------------------
+
+export type DashboardRefreshRun = {
+  id: string;
+  dashboardId: string;
+  status: "queued" | "running" | "completed" | "failed";
+  result?: {
+    successCount: number;
+    failureCount: number;
+    failedWidgetIds: string[];
+  } | null;
+  error?: string | null;
+  createdAt: string;
+  completedAt: string | null;
+};
+
+type DashboardRefreshRunRow = {
+  id: string;
+  dashboard_id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  result: unknown;
+  error: string | null;
+  created_at: string;
+  completed_at: string | null;
+};
+
+/**
+ * Rate limits dashboard refresh runs per dashboard (API_SPEC.md section 13.2).
+ * Returns true if the refresh should be allowed, false if rate limited.
+ */
+export async function canRefreshDashboard(userId: string, dashboardId: string): Promise<boolean> {
+  const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const { count, error } = await supabaseAdmin()
+    .from("dashboard_refresh_runs")
+    .select("*", { count: "exact", head: true })
+    .eq("user_id", userId)
+    .eq("dashboard_id", dashboardId)
+    .gte("created_at", oneHourAgo);
+
+  if (error) return false; // On error, allow (fail open)
+  return (count ?? 0) < 10;
+}
+
+/**
+ * Creates a refresh run record and enqueues a job to process it.
+ * Call after validating rate limits and ownership.
+ * This function creates the refresh_run row and queues the worker job.
+ */
+export async function enqueueDashboardRefresh(
+  userId: string,
+  dashboardId: string,
+  agentId: string | null | undefined,
+): Promise<{ refreshRunId: string; status: "queued" }> {
+  // Verify dashboard ownership
+  const { data: dashboard, error: dashError } = await supabaseAdmin()
+    .from("dashboards")
+    .select("id")
+    .eq("id", dashboardId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (dashError || !dashboard) throw new Error("Dashboard not found.");
+
+  // Check rate limit (max 10 refresh runs per hour per dashboard)
+  const canRefresh = await canRefreshDashboard(userId, dashboardId);
+  if (!canRefresh) {
+    throw Object.assign(new Error("dashboard_refresh_rate_limit"), { code: "P0001" });
+  }
+
+  // Verify agent ownership if provided
+  if (agentId) {
+    const { data: agent, error: agentError } = await supabaseAdmin()
+      .from("agents")
+      .select("id")
+      .eq("id", agentId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (agentError || !agent) throw new Error("Invalid dashboard agent.");
+  }
+
+  const refreshRunId = randomUUID();
+  const now = new Date().toISOString();
+
+  const { error } = await supabaseAdmin().from("dashboard_refresh_runs").insert({
+    id: refreshRunId,
+    dashboard_id: dashboardId,
+    user_id: userId,
+    status: "queued",
+    result: { successCount: 0, failureCount: 0, failedWidgetIds: [] },
+    error: null,
+    created_at: now,
+    completed_at: null,
+  });
+
+  if (error) throw new Error(`Could not enqueue dashboard refresh: ${error.message}`);
+
+  // Enqueue the job for the worker to process (using the imported function from jobs.ts)
+  await enqueueJobFromDashboardRefresh({
+    userId,
+    dashboardId,
+    refreshRunId,
+  });
+
+  return { refreshRunId, status: "queued" };
+}
+
+/**
+ * Enqueues a dashboard refresh job via the worker system.
+ */
+async function enqueueJobFromDashboardRefresh(input: {
+  userId: string;
+  dashboardId: string;
+  refreshRunId: string;
+}): Promise<{ jobId: string }> {
+  const runAt = new Date();
+  const { data, error } = await supabaseAdmin().rpc("enqueue_job", {
+    p_type: "dashboard_refresh",
+    p_payload: {
+      userId: input.userId,
+      dashboardId: input.dashboardId,
+      refreshRunId: input.refreshRunId,
+    },
+    p_user_id: input.userId,
+    p_run_at: runAt,
+    p_unique_key: `dashboard_refresh:${input.dashboardId}:${input.refreshRunId}`,
+  });
+
+  if (error) {
+    throw new Error(`Could not enqueue dashboard refresh job: ${error.message}`);
+  }
+
+  return { jobId: data };
+}
+
+/**
+ * Updates a refresh run's status and result.
+ */
+export async function updateDashboardRefreshStatus(
+  refreshRunId: string,
+  status: "queued" | "running" | "completed" | "failed",
+  result?: { successCount: number; failureCount: number; failedWidgetIds: string[] } | null,
+  error?: string | null,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const updateObj: Record<string, unknown> = {};
+
+  if (status === "running") updateObj.status = status;
+  if (status === "completed" || status === "failed") {
+    updateObj.status = status;
+    updateObj.completed_at = now;
+  }
+  if (result !== undefined) updateObj.result = result;
+  if (error !== undefined) updateObj.error = error;
+
+  const { error: updateError } = await supabaseAdmin()
+    .from("dashboard_refresh_runs")
+    .update(updateObj)
+    .eq("id", refreshRunId);
+
+  if (updateError) throw new Error(`Could not update refresh status: ${updateError.message}`);
+}
+
+/**
+ * Gets a refresh run by ID.
+ */
+export async function getDashboardRefreshRun(refreshRunId: string): Promise<DashboardRefreshRun | null> {
+  const { data, error } = await supabaseAdmin()
+    .from("dashboard_refresh_runs")
+    .select("id,dashboard_id,status,result,error,created_at,completed_at")
+    .eq("id", refreshRunId)
+    .maybeSingle();
+
+  if (error || !data) return null;
+
+  const row = data as DashboardRefreshRunRow;
+  return {
+    id: row.id,
+    dashboardId: row.dashboard_id,
+    status: row.status,
+    result: row.result as { successCount: number; failureCount: number; failedWidgetIds: string[] } | null,
+    error: row.error,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
 }
 

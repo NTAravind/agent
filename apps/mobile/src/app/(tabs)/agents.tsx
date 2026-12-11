@@ -94,14 +94,14 @@ export default function AgentsScreen() {
         setExpandedRowId(null);
         return;
       }
-      router.push({ pathname: '/chat', params: { agentId: agent.id } });
+      router.push({ pathname: '/chat', params: { agentId: agent.id } } as never);
     },
     [expandedRowId, router],
   );
 
   const handleGroupPress = useCallback(
     (group: AgentGroup) => {
-      router.push({ pathname: '/groups/[id]', params: { id: group.id } });
+      router.push({ pathname: '/groups/[id]', params: { id: group.id } } as never);
     },
     [router],
   );

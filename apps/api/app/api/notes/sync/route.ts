@@ -1,6 +1,5 @@
 import { requireUser, toErrorResponse } from "@/lib/auth";
-import { inngest } from "@/lib/inngest/client";
-import { vaultChanged } from "@/lib/inngest/events";
+import { enqueueVaultChanged } from "@/lib/jobs";
 import { isVaultConfigured, vaultRepo } from "@/lib/vault/github";
 import { syncVault } from "@/lib/vault/sync";
 
@@ -35,7 +34,7 @@ export async function POST(request: Request) {
       return Response.json({ ok: true, inline: true, ...result });
     }
 
-    await inngest.send(vaultChanged.create({ userId: user.id }));
+    await enqueueVaultChanged({ userId: user.id });
     return Response.json(
       {
         ok: true,

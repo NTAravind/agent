@@ -2,8 +2,7 @@ import type { Routine } from "@agent/shared";
 import { TaskBriefSchema } from "@agent/shared";
 
 import { insertMessage } from "@/lib/chat/persist";
-import { inngest } from "@/lib/inngest/client";
-import { agentRunRequested, chatCompleted, type AgentRunRequested } from "@/lib/inngest/events";
+import { enqueueAgentRun, enqueueChatCompleted } from "@/lib/jobs";
 import { routineApprovalMode } from "@/lib/agent/dispatch";
 import { postTaskCompleteCard } from "@/lib/agent/task-complete";
 import { sendPush } from "@/lib/push";
@@ -225,18 +224,27 @@ export async function runRoutineTick(
   return result;
 }
 
-/** The default dispatcher — Inngest. */
-async function defaultSend(event: AgentRunRequested): Promise<void> {
-  await inngest.send(agentRunRequested.create(event));
+/** The default dispatcher — worker. */
+async function defaultSend(event: {
+  runId: string;
+  userId: string;
+  goal: string;
+  threadId?: string;
+  agentId?: string;
+  tz?: string;
+  routineId: string;
+  approvalMode?: "gate" | "deny" | "queue";
+}): Promise<void> {
+  await enqueueAgentRun(event);
 }
 
-/** The default memory-extraction dispatcher — Inngest. */
+/** The default memory-extraction dispatcher — worker. */
 async function defaultSendMemory(event: {
   threadId: string;
   userId: string;
   messageId: string;
 }): Promise<void> {
-  await inngest.send(chatCompleted.create(event));
+  await enqueueChatCompleted(event);
 }
 
 /**
@@ -256,15 +264,24 @@ export type RoutineFireDeps = {
   insertMessage?: typeof insertMessage;
   /** The schedule advancer. */
   advance?: typeof advanceRoutine;
-  /** The Inngest dispatcher. */
-  send?: (event: AgentRunRequested) => Promise<void>;
+  /** The worker dispatcher. */
+  send?: (event: {
+    runId: string;
+    userId: string;
+    goal: string;
+    threadId?: string;
+    agentId?: string;
+    tz?: string;
+    routineId: string;
+    approvalMode?: "gate" | "deny" | "queue";
+  }) => Promise<void>;
   /** The outcome handler (a dispatch failure books the outcome). */
   handleOutcome?: (runId: string, status: string) => Promise<void>;
 };
 
 /**
  * Fires one routine: creates the task, then the run, posts the trigger
- * message and queues the run with Inngest.
+ * message and queues the run with the worker.
  */
 async function fireRoutine(
   routine: Routine,

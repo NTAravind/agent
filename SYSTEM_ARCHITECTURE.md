@@ -1,7 +1,7 @@
 # Autonomous AI Agent Platform — System Architecture & Implementation Guide
 
-> **Version:** 2.3
-> **Status:** Development blueprint (Phases 0–11 implemented; Phase 11 live model acceptance pending provider quota)
+> **Version:** 2.4
+> **Status:** Development blueprint (Phases 0–11 implemented; Phase 11 live model acceptance pending provider quota; backend slices added for work tasks, approval batching/inbox, task workspace, and bot read models)
 > **Audience:** Developers maintaining or extending the platform
 
 ---
@@ -18,6 +18,8 @@ This is a **personal, single-user autonomous AI agent platform** with a Next.js 
 - Use external MCP servers as dynamically discovered capabilities
 - Render native dashboards ("canvases") from structured specs
 - Remember facts, preferences, and decisions across conversations
+- Track durable work as work tasks linked to runs (including routine/background/delegated work)
+- Stage/review workspace files produced during runs before keeping them as artifacts
 
 ### High-Level Architecture
 
@@ -51,7 +53,7 @@ This is a **personal, single-user autonomous AI agent platform** with a Next.js 
 |-----------|----------------|
 | **Server owns intelligence, client owns pixels** | All model calls, tool execution, and agent logic run on the server; Expo only renders |
 | **Durable by default** | Anything >~1 min runs in Inngest; never inside a chat request |
-| **Approve before harm** | Sensitive tools (`write_note`, MCP tools flagged `requires_approval`) park the run until user decides |
+| **Approve before harm** | Sensitive tools (`write_note`, delete tools, MCP tools flagged `requires_approval`, workspace keep, dashboard widget removal) park the run until user decides; approvals are bound to exact args and batchable |
 | **Specs, not code** | Agents emit validated JSON (Canvas, tool args); never executable code |
 | **Rebuildable** | Supabase is an index; GitHub vault is source of truth for notes |
 | **Provider-agnostic** | 7 providers behind unified `getModel()` / `withFallback()` layer |
@@ -68,14 +70,17 @@ autonomous-ai/
 │   ├── api/                    # Next.js 16 App Router (API routes, Inngest endpoint)
 │   │   ├── app/api/            # Route handlers (/chat, /agents, /runs, /mcp, /canvases, ...)
 │   │   ├── lib/
-│   │   │   ├── agent/          # LangGraph graphs, state, checkpointer, runs, supervisor, group
+│   │   │   ├── agent/          # LangGraph graphs, state, checkpointer, runs, supervisor, group, dispatch, background runs
 │   │   │   ├── groups/         # Group store/runtime context, privacy policy, collaboration tools
 │   │   │   ├── models/         # Provider registry, resolver, fallback, capability gate, usage
 │   │   │   ├── mcp/            # Registry, connections, tools-loader, providers, security
 │   │   │   ├── chat/           # Streaming, persist, system-prompt, attachments
 │   │   │   ├── knowledge/      # Notes search, memory extraction, vault sync
 │   │   │   ├── canvases/       # Canvas CRUD, validation, renderer components
-│   │   │   ├── approvals/      # Approval lifecycle
+│   │   │   ├── approvals/      # Approval lifecycle (+ digest/consume helpers)
+│   │   │   ├── work-tasks/     # Durable work-task store/status writer/run-sync
+│   │   │   ├── workspace/      # Task workspace storage, quotas, ws_* tools, review/keep
+│   │   │   ├── bot-views/      # Owner-scoped read models (overview, work tasks, inbox)
 │   │   │   ├── supabase/       # Server/admin clients
 │   │   │   ├── inngest/        # Functions, events, client
 │   │   │   ├── tools/          # Web search, fetch_page
@@ -134,7 +139,7 @@ All tables use UUID PKs, `timestamptz`, FKs, and **Row Level Security** (`user_i
 -- Conversations
 threads (id, user_id, agent_id, group_id, title, created_at, updated_at)
 messages (id, thread_id, user_id, role, agent_id, model, parts jsonb,
-          from_agent_id, to_agent_id, handoff jsonb, run_id, created_at)
+          from_agent_id, to_agent_id, handoff jsonb, run_id, created_at)  -- run_id links task/group transcript rows
 
 -- Memory (long-term, cross-thread)
 memories (id, user_id, kind[fact|preference|decision|task], content, source_thread_id, embedding vector(768), created_at)
@@ -157,11 +162,16 @@ skills (id, user_id, slug, name, description, body, tools text[], vault_path, gi
 agent_skills (agent_id, skill_id, enabled)  -- PK (agent_id, skill_id); RLS joins through agents
 
 -- Runs & Events
-agent_runs (id, user_id, agent_id, thread_id, parent_run_id, group_id, group_context jsonb,
-            group_depth, goal, status[queued|running|awaiting_approval|paused|succeeded|failed|cancelled],
+agent_runs (id, user_id, agent_id, thread_id, parent_run_id, group_id, routine_id, work_task_id,
+            idempotency_key, thread_context jsonb, group_context jsonb, group_depth,
+            goal, status[queued|running|awaiting_approval|paused|succeeded|failed|cancelled],
             result, error, model, tokens_used, created_at, finished_at)
 run_events (id bigserial, run_id, type[node_start|node_end|tool_call|tool_result|message|error], payload jsonb, created_at)
-approvals (id, run_id, user_id, tool_name, args, reason, status[pending|approved|denied|expired], created_at, decided_at, expires_at)
+approvals (id, run_id, user_id, tool_name, args, args_digest, reason, batch_id, flagged, flags jsonb,
+           status[pending|approved|denied|expired], consumed_at, created_at, decided_at, expires_at)
+chat_approval_grants (id, tool_call_id unique, user_id, thread_id, agent_id, connection_id, tool_name,
+                      input_digest, status[pending|denied|expired|consumed], expires_at, decided_at, consumed_at)
+agent_tool_permissions (id, agent_id, tool_name, approval_requires) -- persistent native-tool "once is enough" grants
 
 -- Canvas
 canvases (id, user_id, title, spec jsonb, data_sources jsonb, version, created_by_run, created_at, updated_at)
@@ -184,6 +194,19 @@ routines (id, user_id, agent_id, thread_id, name, prompt, schedule jsonb, rrule,
           next_run_at, last_run_at, consecutive_failures, created_at, updated_at)
 -- agent_runs gains: routine_id, scheduled_for (unique(routine_id, scheduled_for)), tz
 -- agents gains: primary_thread_id   -- agents are chats: one persistent thread per agent
+
+-- Work tasks (durable goal behind runs)
+work_tasks (id, user_id, agent_id, root_task_id, parent_task_id, stage, depends_on[],
+            idempotency_key, conversation_id, routine_id, objective, brief jsonb, plan jsonb,
+            status[pending|running|awaiting_approval|awaiting_review|completed|failed|cancelled|skipped],
+            result jsonb, completion_criteria jsonb, revision_count, started_at, finished_at, timestamps)
+-- agent_runs.work_task_id links execution attempts to a work task; run-sync reconciles lifecycle
+
+-- Workspace (Phase 5A, feature-flagged WORKSPACE_BACKEND=supabase)
+workspace_files (id, user_id, path unique(user_id,path), created_by_agent, work_task_id, group_run_id, run_id,
+                 mime, size, content_hash, status[temp|pending_review|kept|discarded],
+                 description, source, deliverable, review_batch_id, expires_at, timestamps)
+-- Private Storage bucket `workspace`; RLS select-own; server-only writes. temp files reviewed via Review Files batch.
 
 -- Agent groups & handoff (Phase 11) — dynamic, separate from Supervisor
 agent_groups (id, user_id, name, description, lead_agent_id, mode[handoff|roundtable],
@@ -432,10 +455,19 @@ Declarations (schemas only) → executed by `tool_exec` after gate.
 | `handoff_to(agent, task, context?)` | no | Group-only: ends the current member turn and routes the task to an owned group member |
 | `ask_agent(agent, question)` | no | Group-only: consults an owned group member and returns the answer without transferring control |
 | `post_to_group(message)` | no | Group-only: persists a visible progress update in the group chat |
+| `start_background_run(objective, task?, idempotency_key?)` | no | Creates/reuses a durable work task + agent run and dispatches Inngest; delegated children may not start background work |
+| `get_task_status(run_id?)` / `list_background_tasks(...)` | no | Read caller-owned background run/task status (scoped to the same agent/thread when in a task thread) |
+| `ws_write(path,content,mime?,description?,deliverable?)` | no | Workspace temp-file write (text-like only, size/quota limited, server-resolved path). Only offered when `WORKSPACE_BACKEND=supabase` |
+| `ws_read(path)` / `ws_list()` | no | Read/list run workspace files; reads return untrusted-data notice. Only offered when workspace enabled |
+| `workspace_keep_file` | **server-only** (approval) | Never offered to models. Review Files batch-approval action that keeps an approved temp file into artifacts |
 
 **MCP Tools:** Loaded dynamically at run start via `loadMcpToolsForRun()` — namespaced as `mcp_<slug>_<tool>`, max 20 per run.
 
 **Skill index:** Each run loads the agent's assigned skills (`loadSkillIndexForRun`) and injects *name + description only* into the `act_llm` and `finalize` system prompts (`GraphDeps.skillIndex`); the body is fetched on demand by `load_skill`. `tool_exec` records narrowing as a `toolAllow` payload on the `tool_exec` `node_end` timeline event.
+
+**Work tasks & background runs:** durable work is represented as `work_tasks` rows linked to `agent_runs.work_task_id`. Routine fires create the task first (idempotent by occurrence key) then the linked run. `start_background_run` is a model-callable door to the same durable path (creates/reuses task+run, dispatches Inngest) but is refused for delegated children. Run lifecycle sync (`lib/work-tasks/run-sync.ts`) reconciles task status best-effort and never blocks the run.
+
+**Workspace (feature-flagged):** when `WORKSPACE_BACKEND=supabase`, runs get `ws_write/ws_read/ws_list` for temp text files under a server-derived root. At run end, temp files become `pending_review` and a Review Files batch approval (`workspace_keep_file`) is raised; keep copies temp→artifacts and verifies hash/size. Workspace is off by default (no tools/routes expose files).
 
 **Productivity tools (Phase 9):** Task/event tools live in the same registry and run through the same gate. `create_*`/`list_*`/`complete_*`/`find_free_slots` never need approval; `update_*` needs approval **only** when the target row's `created_by='user'`; `delete_*` always needs approval. Tool-created rows carry `created_by='agent'` and the run's `source_run_id`; `extractMemories` writes detected tasks as `created_by='suggested'` rows (shown in the app as suggestions to accept/dismiss) instead of memories. Results are capped at 50 items.
 
@@ -449,18 +481,41 @@ Declarations (schemas only) → executed by `tool_exec` after gate.
 // apps/api/lib/agent/graph.ts
 export async function runAgent(input: RunAgentInput): Promise<{ status, result? }>
 export async function resumeAgentRun(input: { runId, userId }): Promise<{ status, result? }>
-
 // RunAgentInput: { runId, userId, goal, threadId?, preferredModel?, approvalMode?: "gate" | "deny" }
+
+// apps/api/lib/agent/execute.ts
+export async function executeRun(input): Promise<{ status, result? }>
+export async function resumeExecution(input): Promise<{ status, result? }>      // run/resumed (pause/wake resume)
+export async function resumeAfterApproval(input): Promise<{ status, result? }>    // approval/decided (dispatches supervisor vs agent)
 ```
 
-- `runAgent`: Creates run row (`queued`), loads MCP runtime, compiles graph with checkpointer, invokes
-- `resumeAgentRun`: Reloads same MCP runtime, recompiles, invokes with `Command({ resume: true })`
-- Both called from Inngest `agent/run.requested` and `approval/decided` handlers
-- **Token accounting:** a run that parks on an approval keeps the tokens it already spent; the
-  resume adds to the persisted total instead of replacing it, so a run (and a group budget) never
-  under-reports. The group parent derives its total from the child rows for the same reason.
+- `runAgent`/`resumeAgentRun`: load MCP runtime, compile graph with Postgres checkpointer (`agent-run-${runId}`), invoke / resume with `Command({ resume: true })`.
+- `executeRun()` is the durable dispatch entry (Inngest `agent/run.requested`). It selects kind via `selectRunDispatch()` (`group` | `group-member` | `supervisor` | `agent`), loads run context (including `routine_id`/`work_task_id`/thread/group context), applies routine/delegated-child approval policy (`routine.approval_mode` via `routineApprovalMode()`; delegated child defaults to `deny`), and routes to `runSupervisor`, `runGroupMemberTurn`, or `runAgent`.
+- `resumeExecution()` handles parked-run resume (`run/resumed`, e.g. `POST /api/runs/:id/resume`): reconciles task state, restores `awaiting_approval` when a paused run is still parked on undecided approval, re-applies routine approval mode, then continues via `executeRun({ resume: true })`. `resumeAfterApproval()` handles `approval/decided` and resumes the affected run only (supervisor graph vs single-agent graph by stored run shape); it never bulk-resumes other awaiting runs in the same thread.
+- Run-lifecycle reconciliation is best-effort: task-stage mapping (`running/awaiting_approval|awaiting_review|succeeded/failed/cancelled`) is synced through `reconcileWorkTaskForRun()` from run creation/transition points; sync failures are logged and do not fail the run.
+- **Token accounting:** a run that parks on an approval keeps the tokens it already spent; resume adds to the persisted total (group parent total is derived from child rows).
 
-### 6.4 Dynamic Agent Groups (`apps/api/lib/agent/group.ts`)
+### 6.4 Durable Work Tasks, Background Runs & Workspace
+
+**Work tasks (`lib/work-tasks/*`)** are the durable “goal” record behind execution. `work_tasks` rows store objective/brief/plan/status/result, optional `conversation_id`/`routine_id`, root/parent linkage, and idempotency keys. `agent_runs.work_task_id` links runs to the task.
+
+- **Run sync:** `reconcileWorkTaskForRun()` maps run lifecycle to task status (`running` / `awaiting_approval` / `awaiting_review` / `completed` / `failed` / `cancelled`) and is called from run create/execute/resume/transition paths best-effort (never blocks run progress).
+- **Sources:** routine tick creates/reuses a task by occurrence idempotency key, then creates a linked run. `start_background_run` (model tool) creates/reuses a task+run for the caller’s Bot/thread context and dispatches `agent/run.requested`.
+- **Background-run start rules:** caller identity is taken from the current run row (Bot/thread/timezone), not model args; model supplies objective/task/idempotency key. Delegated children are denied from starting background work (`delegated_child_cannot_start_background_work`). Reused live task can return `task_already_running`; reused terminal task returns `task_already_finished` unless `force_new_task` is explicitly handled by route/service callers.
+- **Background status tools:** `get_task_status` / `list_background_tasks` read caller-owned runs/tasks (scoped to same agent/thread when invoked from a task thread) for polling without model-written SQL.
+- **Task-complete/transcript:** Inngest run handlers persist a run transcript row idempotently (`persist-run-transcript` step) and post a task-complete card (`post-task-complete` step) for completed work-task runs; group/child/routine transcript ownership rules remain specific to those run kinds.
+- **Workspace (`lib/workspace/*`, flag `WORKSPACE_BACKEND=supabase`):** server-derived run roots hold temp text files (`ws_write/ws_read/ws_list`). Paths are resolved/sandboxed by server; writes enforce text-like MIME, max file size, and per-task quota. On run end, temp files become `pending_review` and a Review Files batch approval is emitted (`workspace_keep_file`, server-only tool, not model-callable). Keep copies temp→artifacts, verifies hash/size, marks kept; discard/expired handling prevents temp leakage. User-facing routes are owner-scoped: `GET /api/workspace/files` (list), `GET /api/workspace/files/:id/content` (text content, untrusted-data wrapper; 415/413 on unsupported/too-large), `DELETE /api/workspace/files/:id` (idempotent discard, frees quota). Disabled workspace returns `workspace_disabled` (409 on content/delete; list reports disabled).
+
+### 6.5 Bot Read Models / Task Routes
+
+Owner-scoped read models (`lib/bot-views/*`) power Bot surfaces without exposing cross-user data:
+
+- `GET /api/agents/:id/overview` returns `BotOverview` (Bot identity + `workInFlight` active work tasks, recent `producedFiles` from workspace artifacts, recent completed/running/failed runs, `needsAttentionCount`).
+- `GET /api/work-tasks/:id` returns `WorkTaskDetail` (`task`, linked `agent`, `sourceThread`, chronological `runs`, `currentRunId`) or 404 when missing/not owned.
+- `GET /api/approvals/inbox` returns grouped pending approvals (`batch` entries with full `BatchView` + single entries) sorted by soonest expiry.
+- Approval decisions: `POST /api/approvals/:id` (single, non-batch only) and `POST /api/approvals/batch/:batchId` (atomic batch decisions; expired pending marked denied; run resumed only when request closes the batch). `GET /api/approvals/batch/:batchId` returns the batch card view.
+
+### 6.6 Dynamic Agent Groups (`apps/api/lib/agent/group.ts`)
 
 Groups are a separate mechanism from Supervisor. Supervisor remains the fixed
 `delegate → fan_out → verify → merge` graph and keeps its parallel children with
@@ -556,7 +611,7 @@ interface SupervisorState {
 | Node | Model | Key Logic |
 |------|-------|-----------|
 | `delegate` | FAST_MODELS | LLM splits goal into briefs per specialist; `normalizeBriefs()` ensures ≥2 distinct agents, pads with generic tasks if needed |
-| `fan_out` | — | For each brief: create/load child run (`parent_run_id`), run `runAgent({ approvalMode: "deny" })` in parallel (`Promise.allSettled`). Idempotent on retry (reuses existing child runs by index). |
+| `fan_out` | — | For each brief: create/load child run (`parent_run_id`), run `runAgent({ approvalMode: "deny" })` in parallel (`Promise.allSettled`). Idempotent on retry (reuses existing child runs by index). Sensitive calls are auto-denied and recorded as proposals (not parked approvals). |
 | `verify` | Cross-provider | `pickCrossProviderModel(workerProviders)` — selects strongest model from provider **not used by any worker**. Falls back to FINAL_MODELS if no cross-provider option. Outputs bullet corrections or "No material issues." |
 | `merge` | FINAL_MODELS | Synthesizes final report from specialist answers + verification notes |
 
@@ -765,7 +820,11 @@ type CanvasComponent =
 
 ```typescript
 // apps/api/lib/approvals.ts
-export const SENSITIVE_TOOLS = new Set(["write_note", "delete_task", "delete_event", "delete_routine"]);
+export const SENSITIVE_TOOLS = new Set([
+  "write_note", "delete_task", "delete_event", "delete_routine",
+  "workspace_keep_file",      // Review Files keep decision (server-only tool)
+  "remove_dashboard_widget",  // destructive dashboard mutation
+]);
 export const CONDITIONAL_APPROVAL_TOOLS = new Set(["update_task", "update_event"]);
 // MCP tools: per-tool `requires_approval` (default true, risk_level=high forces true)
 ```
@@ -786,32 +845,40 @@ Tool Gate (graph node)
     │
     ├─► Sensitive tool detected
     │
-    ├─► findLatestApprovalForRunTool(runId, toolName)
-    │     ├─► Not found → createApproval({ status: "pending", expires_at: +24h })
+    ├─► Resolve by exact call binding (run_id + tool_name + args_digest)
+    │     ├─► Not found → createApproval({ status: "pending", expires_at: +24h, args_digest })
     │     │         → appendRunEvent(tool_call, { approvalId })
     │     │         → updateRun(status: "awaiting_approval")
     │     │         → interrupt({ approvalId, tool })  // PARKS RUN
     │     │
     │     └─► Found → check status
-    │           ├─► "approved" → allow
-    │           ├─► "denied"/"expired" → deny, add to toolLog "DENIED: do not retry"
+    │           ├─► "approved" (unconsumed) → allow; tool_exec records execution/consumption
+    │           ├─► "denied"/"expired"/consumed-invalid → deny, add to toolLog "DENIED: do not retry"
     │           └─► "pending" + expired → mark expired, treat as denied
     │
     └─► Non-sensitive → allow
 
-User Decision (POST /api/approvals/:id { decision: "approve"|"deny", edits? })
+User Decision
+    ├─► POST /api/approvals/:id { decision: "approve"|"deny" }
+    │     → decides single approval, emits approval/decided, resumes run
+    │     → 409 for batch items (batch items must be decided via batch route)
+    ├─► POST /api/approvals/batch/:batchId { decisions?/all?, confirm? }
+    │     → atomic validation; server recomputes approve-all confirm (count/distinctTargets)
+    │     → verification-flagged items never decidable/executable
+    │     → expired pending items stored as denied
+    │     → resumes run only when this request closed the batch
     │
-    ├─► decideApproval() → updates status, decided_at
-    ├─► inngest.send(approval/decided { approvalId })
-    │
-    └─► Inngest handler → resumeAgentRun(runId) → graph continues from gate
+    └─► Inngest approval/decided handler resumes the correct graph:
+          supervisor run → runSupervisor resume; otherwise → runAgent resume
 
-Expiry: Cron or inline check marks pending+expired as "expired" (treated as denied)
+Expiry: expired pending approvals are treated as denied; batch decision marks expired rows as denied.
 ```
 
-### Supervisor Children
+**Approval binding/safety:** approvals are bound to canonical arg digest (`args_digest`); execution is idempotent (`consumed_at`/execution ledger) so retries do not replay side effects. `GET /api/approvals/inbox` groups pending approvals across Bots/runs into batch entries or single entries (soonest-expiry first) for the inbox UI; `GET /api/approvals/batch/:batchId` returns the card view (decidable items + flagged items).
 
-Run with `approvalMode: "deny"` — sensitive calls **auto-denied** immediately, never park. Model must work around.
+### Supervisor / Delegated Children
+
+Delegated children run with `approvalMode: "deny"` — sensitive calls do **not** park the child. They are recorded as proposals (with exact args digest/rationale) for the parent to batch into a user approval round. Ordinary supervisor-child behavior remains “no unattended sensitive side effects.”
 
 ---
 
@@ -947,13 +1014,18 @@ User → POST /api/chat → streamText (withFallback) → UI stream → persist 
 
 ### 16.2 Long Task (Agent Run)
 ```
-User → POST /api/agents/run { goal, agentId? } → agent_runs(queued) → inngest.send(agent/run.requested)
-      → Inngest: runAgent() [checkpointed steps] → run_events timeline
-      → Tool gate: approval? → approvals row → interrupt → awaiting_approval
-      → User: POST /api/approvals/:id → inngest.send(approval/decided)
-      → Inngest: resumeAgentRun() → continues
-      → Finalize: agent_runs(succeeded) + result message + optional canvas
-      → App polls GET /api/runs/:id (includes full run_events) for live timeline
+User → POST /api/agents/run { goal, agentId?, threadId?, groupId? }
+      → create run (queued; may link work_task_id/routine_id/group context) → inngest.send(agent/run.requested)
+Inngest (run.requested) → executeRun()
+      → select run kind: group | group-member | supervisor | agent
+      → run graph with Postgres checkpointer (`agent-run-${runId}`)
+      → tool gate: sensitive? create exact-arg approval (args_digest), park run (awaiting_approval) on interrupt
+      → user decision: POST /api/approvals/:id (single) or /api/approvals/batch/:batchId (batch)
+      → inngest.send(approval/decided) → resumeRunForApprovalByKind() (affected run only)
+      → manual resume: POST /api/runs/:id/resume → run/resumed → resumeRunByKind() (reconciles parked approvals)
+      → on completion/failure/cancel: reconcile linked work_task status (best-effort)
+      → persist transcript row idempotently; post task-complete card when applicable
+Mobile → GET /api/runs/:id (timeline/events) or Supabase Realtime
 ```
 
 ### 16.3 Supervisor Task
@@ -961,6 +1033,7 @@ User → POST /api/agents/run { goal, agentId? } → agent_runs(queued) → inng
 User → POST /api/agents/run (supervisor agent) → runSupervisor()
       → delegate: LLM creates briefs for ≥2 specialists
       → fan_out: parallel child runs (approvalMode: "deny")
+      → sensitive child calls are auto-denied and recorded as proposals (exact args digest/rationale), not parked approvals
       → verify: cross-provider model checks for contradictions
       → merge: synthesizes final report
       → Single parent run with embedded children in GET /api/runs/:id
@@ -1046,6 +1119,37 @@ chat screen both route a group thread to the group screen.
 
 ---
 
+## 16.9 Work Task / Background Run / Workspace Review (current backend slices)
+
+```
+User/Agent starts durable work
+      → start_background_run (model tool) OR routine tick / POST /api/agents/run path
+      → create/reuse work_task (idempotency key) + create agent_run(work_task_id,...)
+      → inngest.send(agent/run.requested)
+      → executeRun() dispatches by run kind (group/group-member/supervisor/agent)
+      → run transitions reconcile to work_task status (best-effort)
+
+Background status
+      → get_task_status / list_background_tasks read caller-owned run/task rows
+
+Workspace (when WORKSPACE_BACKEND=supabase)
+      → ws_write/ws_read/ws_list operate on server-resolved temp run root
+      → run end: temp files → pending_review; emit Review Files batch (`workspace_keep_file`)
+      → user decides via POST /api/approvals/batch/:batchId
+      → keep copies temp→artifacts + verifies hash/size; discard removes temp
+      → GET /api/workspace/files lists caller files; GET /api/workspace/files/:id/content reads text; DELETE /api/workspace/files/:id discards
+
+Approval resume
+      → POST /api/approvals/:id (single) or /api/approvals/batch/:batchId (batch)
+      → emit approval/decided
+      → Inngest resumes only the affected run kind (supervisor/group-member/agent)
+
+Bot read surfaces
+      → GET /api/agents/:id/overview (in-flight/recent work, produced files, needs attention)
+      → GET /api/work-tasks/:id (task + source thread + runs/currentRunId)
+      → GET /api/approvals/inbox (pending single/batch approvals, soonest expiry first)
+```
+
 ## 17. Configuration & Environment
 
 ### Required Vercel Env Vars
@@ -1063,6 +1167,10 @@ chat screen both route a group thread to the group screen.
 | `GITHUB_VAULT_TOKEN`, `GITHUB_VAULT_REPO` | Vault sync (e.g. `owner/repo`) |
 | `GITHUB_WEBHOOK_SECRET` | HMAC verification |
 | `ENCRYPTION_KEY` | 32-byte hex for AES-256-GCM (MCP credentials) |
+| `TOOL_APPROVAL_SECRET` | Optional HMAC secret for signed approval-digest tokens (defaults to `ENCRYPTION_KEY` in dev) |
+| `WORKSPACE_BACKEND` | `off` (default) or `supabase` to enable task workspace storage/routes/tools |
+| `WORKSPACE_STORAGE_BUCKET` | Workspace bucket name (default `workspace`) |
+| `WORKSPACE_MAX_FILE_BYTES`, `WORKSPACE_MAX_TASK_BYTES` | Optional workspace size caps (defaults 10 MB/file, 100 MB/task-run root) |
 | `EXPO_PUBLIC_API_BASE_URL` | Mobile → API base |
 
 ### Mobile (Expo) Env

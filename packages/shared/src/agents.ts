@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { PermissionModeSchema, DEFAULT_PERMISSION_MODE } from "./mcp";
 import { ProposalFlagSchema } from "./work-tasks";
 
 /** Agent entity + runs and their timeline events. */
@@ -51,7 +52,9 @@ export const AgentCreateSchema = z.object({
 export type AgentCreate = z.infer<typeof AgentCreateSchema>;
 
 /** PATCH /api/agents/:id body — every field optional; `null` clears. */
-export const AgentPatchSchema = AgentCreateSchema.partial();
+export const AgentPatchSchema = AgentCreateSchema.partial().extend({
+  permissionMode: PermissionModeSchema.optional(),
+});
 export type AgentPatch = z.infer<typeof AgentPatchSchema>;
 
 /** Agent as API responses return it (camelCase, avatar as an object). */
@@ -73,6 +76,8 @@ export const AgentSchema = z.object({
    * the agent resumes this thread.
    */
   primaryThreadId: z.string().uuid().nullable().optional(),
+  /** Permission mode controlling tool gating behavior. */
+  permissionMode: PermissionModeSchema.default(DEFAULT_PERMISSION_MODE).optional(),
   createdAt: z.string(),
 });
 export type Agent = z.infer<typeof AgentSchema>;

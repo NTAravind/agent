@@ -12,6 +12,7 @@ type Props = {
   models: ModelOption[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  variant?: 'default' | 'composer';
 };
 
 const CAPABILITIES = [
@@ -69,6 +70,7 @@ export function ModelPicker({
   models,
   selectedId,
   onSelect,
+  variant = 'default',
 }: Props) {
   const [open, setOpen] = useState(false);
   const insets = useSafeAreaInsets();
@@ -89,10 +91,11 @@ export function ModelPicker({
         accessibilityRole="button"
         accessibilityLabel={`Choose model${value ? `, selected ${value.label}` : ''}`}
         accessibilityHint="Opens the model list"
+        hitSlop={6}
         onPress={() => setOpen(true)}
         style={({ pressed }) => [
           styles.trigger,
-          shadow.floating,
+          variant === 'composer' ? styles.triggerComposer : shadow.floating,
           { opacity: pressed ? 0.6 : 1 },
         ]}
       >
@@ -227,7 +230,8 @@ export function ModelBadges({
 
 const styles = StyleSheet.create({
   trigger: {
-    maxWidth: 220,
+    maxWidth: 210,
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -235,6 +239,14 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     paddingHorizontal: 12,
     paddingVertical: 7,
+  },
+  triggerComposer: {
+    height: 36,
+    maxWidth: 200,
+    backgroundColor: colors.surfaceRaised,
+    paddingVertical: 0,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.divider,
   },
   triggerText: {
     fontSize: 14,

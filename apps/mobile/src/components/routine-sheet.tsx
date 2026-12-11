@@ -467,7 +467,7 @@ export function RoutineDetailSheet({ routine, onClose, onChanged, onRunNow }: De
                   <View key={run.id}>
                     {index > 0 && <HairlineDivider inset={space.md} />}
                     <Pressable
-                      onPress={() => router.push({ pathname: '/run', params: { id: run.id } })}
+                      onPress={() => router.push({ pathname: '/run', params: { id: run.id } } as never)}
                       accessibilityRole="button"
                       accessibilityLabel={`Open the run of ${run.scheduledFor ?? run.createdAt}`}
                       style={({ pressed }) => [

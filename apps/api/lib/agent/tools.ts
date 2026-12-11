@@ -33,8 +33,31 @@ import {
   type EventRow,
   type TaskRow,
 } from "@/lib/productivity";
-import { validateCanvasSpec } from "@agent/shared";
+import {
+  validateCanvasSpec,
+  CanvasDataSourceSchema,
+  DashboardCreateSchema,
+  DashboardIdSchema,
+  DashboardUpdateSchema,
+  AddWidgetSchema,
+  UpdateWidgetSchema,
+} from "@agent/shared";
+import {
+  DashboardCreate,
+  DashboardUpdate,
+  DashboardWidget,
+} from "@agent/shared";
+import { DashboardWidgetType } from "@agent/shared";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import {
+  createDashboard,
+  getDashboard,
+  updateDashboard,
+  addWidgetToDashboard,
+  updateDashboardWidget,
+  removeDashboardWidget,
+  enqueueDashboardRefresh,
+} from "@/lib/dashboards";
 import {
   workspaceKeepToolDeclaration,
   workspaceToolDeclarations,
@@ -43,6 +66,7 @@ import {
   executeWorkspaceRead,
   executeWorkspaceWrite,
 } from "@/lib/workspace/tools";
+import { runAgentId as fetchAgentId } from "@/lib/skills/load";
 
 /**
  * The agent's tool layer, split in two halves:
@@ -95,6 +119,9 @@ export const CREATION_SHAPED_TOOLS = new Set([
   "create_routine",
   "start_background_run",
   "workspace_keep_file",
+  // Dashboard tools (Phase 13.2): create_dashboard and refresh_dashboard are creation-shaped for idempotency
+  "create_dashboard",
+  "refresh_dashboard",
 ]);
 
 /** True for the internal tools that create a row. */
@@ -334,6 +361,52 @@ export const declarations = {
   // The workspace tools (Phase 5A). They are only offered when the workspace
   // is switched on (`WORKSPACE_BACKEND=supabase`) — see `declarationTools`.
   ...workspaceToolDeclarations,
+  // Dashboard tools (Phase 13.2) — once is enough pattern via approval_requires = false
+  create_dashboard: {
+    description:
+      "Create a new dashboard. The dashboard_id is auto-generated. Returns the dashboard with its id. No approval needed (creation-shaped for idempotency).",
+    inputSchema: DashboardCreateSchema,
+  },
+
+  get_dashboard: {
+    description:
+      "Get a dashboard by id. Returns the dashboard with its widgets. No approval needed.",
+    inputSchema: DashboardIdSchema,
+  },
+
+  update_dashboard: {
+    description:
+      "Update a dashboard's fields. Returns the updated dashboard. No approval needed.",
+    inputSchema: DashboardUpdateSchema,
+  },
+
+  add_dashboard_widget: {
+    description:
+      "Add a widget to a dashboard without replacing existing widgets. Returns the updated dashboard. No approval needed (once is enough pattern).",
+    inputSchema: AddWidgetSchema,
+  },
+
+  update_dashboard_widget: {
+    description:
+      "Update an existing widget in a dashboard. Returns the updated dashboard with the widget id. No approval needed (once is enough pattern).",
+    inputSchema: UpdateWidgetSchema,
+  },
+
+  remove_dashboard_widget: {
+    description:
+      "Remove a widget from a dashboard. Returns the updated dashboard. Requires approval.",
+    inputSchema: z.object({
+      dashboardId: z.string().uuid(),
+      widgetId: z.string().uuid(),
+    }),
+  },
+
+  refresh_dashboard: {
+    description:
+      "Queue a refresh of all widgets in a dashboard's data sources. Rate limited to 10 refresh requests per dashboard per hour. Returns { refreshRunId, status: 'queued' }. No approval needed (once is enough pattern).",
+    inputSchema: DashboardIdSchema,
+  },
+
   // The server-only keep tool (Phase 5A): it is declared so the ceiling and
   // the gate know it, but it is never offered to a model — see
   // `SERVER_ONLY_TOOLS`.
@@ -941,6 +1014,108 @@ export async function executeToolCall(
       // user approved it.
       const parsed = workspaceKeepToolDeclaration.inputSchema.parse(args);
       return await executeWorkspaceKeep(parsed, context);
+    }
+
+    // --- Dashboard tools (Phase 13.2) -----------------------------------------
+    // These tools follow the "once is enough" pattern via approval_requires = false.
+    // Only remove_dashboard_widget is in SENSITIVE_TOOLS (requires approval).
+
+    case "create_dashboard": {
+      const parsed = DashboardCreateSchema.parse(args);
+      try {
+        const dashboard = await createDashboard(context.userId, parsed);
+        return { dashboard };
+      } catch (e: any) {
+        return { failed: true, error: e.message };
+      }
+    }
+
+    case "get_dashboard": {
+      const parsed = DashboardIdSchema.parse(args);
+      try {
+        const dashboard = await getDashboard(context.userId, parsed);
+        if (!dashboard) return { failed: true, error: "Dashboard not found or not accessible." };
+        return { dashboard };
+      } catch (e: any) {
+        return { failed: true, error: e.message };
+      }
+    }
+
+    case "update_dashboard": {
+      const parsed = DashboardUpdateSchema.parse(args);
+      try {
+        // Convert tool input to the format expected by updateDashboard
+        // Note: createdByAgentId is not set by the tool (agents don't set this),
+        // and widgets are updated via the widget-specific tools
+        const dashboard = await updateDashboard(context.userId, parsed.dashboardId, {
+          title: parsed.updates.title,
+          description: parsed.updates.description,
+          layout: parsed.updates.layout,
+        });
+        if (!dashboard) return { failed: true, error: "Dashboard not found or not accessible." };
+        return { dashboard };
+      } catch (e: any) {
+        return { failed: true, error: e.message };
+      }
+    }
+
+    case "add_dashboard_widget": {
+      const parsed = AddWidgetSchema.parse(args);
+      try {
+        const dashboardId = (args as { dashboardId: string }).dashboardId ?? parsed.dashboardId;
+        const result = await addWidgetToDashboard(context.userId, dashboardId, parsed.widget, undefined);
+        if (!result) return { failed: true, error: "Dashboard not found or not accessible." };
+        return { dashboard: result.dashboard, widgetId: result.widgetId };
+      } catch (e: any) {
+        return { failed: true, error: e.message };
+      }
+    }
+
+    case "update_dashboard_widget": {
+      const updateWidgetParsed = UpdateWidgetSchema.parse(args);
+      try {
+        const dashboardId = (args as { dashboardId: string }).dashboardId;
+        const widgetId = (args as { widgetId: string }).widgetId;
+        const result = await updateDashboardWidget(
+          context.userId,
+          dashboardId,
+          widgetId,
+          updateWidgetParsed,
+          undefined,
+        );
+        if (!result) return { failed: true, error: "Dashboard or widget not found." };
+        return { dashboard: result.dashboard, widgetId: result.widgetId };
+      } catch (e: any) {
+        return { failed: true, error: e.message };
+      }
+    }
+
+    case "remove_dashboard_widget": {
+      const parsed = z.object({
+        dashboardId: z.string().uuid(),
+        widgetId: z.string().uuid(),
+      }).parse(args);
+      try {
+        const result = await removeDashboardWidget(context.userId, parsed.dashboardId, parsed.widgetId, undefined);
+        if (!result) return { failed: true, error: "Dashboard or widget not found." };
+        return { dashboard: result.dashboard, widgetId: result.widgetId };
+      } catch (e: any) {
+        return { failed: true, error: e.message };
+      }
+    }
+
+    case "refresh_dashboard": {
+      const parsed = DashboardIdSchema.parse(args);
+      try {
+        // Rate limiting is enforced by the database function
+        const result = await enqueueDashboardRefresh(context.userId, parsed, undefined);
+        return { refreshRunId: result.refreshRunId, status: result.status };
+      } catch (e: any) {
+        if (e.message === "dashboard_refresh_rate_limit" || e.code === "P0001") {
+          return { failed: true, error: "Rate limit exceeded: max 10 refreshes per dashboard per hour." };
+        }
+        return { failed: true, error: e.message };
+      }
     }
 
     default:

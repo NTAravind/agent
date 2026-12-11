@@ -21,8 +21,7 @@ import {
   titleFromParts,
 } from "@/lib/chat/persist";
 import { getGroupRuntime } from "@/lib/groups/store";
-import { inngest } from "@/lib/inngest/client";
-import { agentRunRequested } from "@/lib/inngest/events";
+import { enqueueAgentRun } from "@/lib/jobs";
 import { defaultMobileModel, primeMobileModel } from "@/lib/models/catalog";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { defaultAgentId } from "@/lib/mcp/tools-loader";
@@ -80,7 +79,7 @@ async function createRunOnce(
 }
 
 /**
- * Sends the run event to Inngest.
+ * Enqueues the run job for the worker.
  *
  * A dispatch failure must not leave a queued run that nobody will ever
  * execute: the run is failed so the user sees the outcome instead of a task
@@ -88,10 +87,18 @@ async function createRunOnce(
  */
 async function dispatchRun(input: {
   runId: string;
-  event: ReturnType<typeof agentRunRequested.create>;
+  userId: string;
+  goal: string;
+  threadId?: string;
+  preferredModel?: string;
+  tz?: string;
+  agentId?: string;
+  groupId?: string;
+  routineId?: string;
+  approvalMode?: "gate" | "deny" | "queue";
 }): Promise<void> {
   try {
-    await inngest.send(input.event);
+    await enqueueAgentRun(input);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await failRun(input.runId, `Could not start the task: ${message}`);
@@ -334,14 +341,11 @@ export async function POST(request: Request) {
 
       await dispatchRun({
         runId: run.id,
-        event: agentRunRequested.create({
-          runId: run.id,
-          userId: user.id,
-          goal,
-          threadId,
-          groupId: group.id,
-          ...(body.tz ? { tz: body.tz } : {}),
-        }),
+        userId: user.id,
+        goal,
+        threadId,
+        groupId: group.id,
+        ...(body.tz ? { tz: body.tz } : {}),
       });
       return Response.json(
         { runId: run.id, status: "queued", groupId: group.id, threadId },
@@ -488,17 +492,14 @@ export async function POST(request: Request) {
       });
     }
 
-    await dispatchRun({
+    await enqueueAgentRun({
       runId: run.id,
-      event: agentRunRequested.create({
-        runId: run.id,
-        userId: user.id,
-        ...(agentId ? { agentId } : {}),
-        goal,
-        threadId: threadId ?? undefined,
-        preferredModel,
-        ...(body.tz ? { tz: body.tz } : {}),
-      }),
+      userId: user.id,
+      goal,
+      threadId: threadId ?? undefined,
+      preferredModel,
+      agentId: agentId ?? undefined,
+      tz: body.tz,
     });
 
     return Response.json(

@@ -3,7 +3,11 @@ import { runSupervisor, resumeSupervisorRun } from "@/lib/agent/supervisor";
 import { runGroup } from "@/lib/agent/group";
 import { selectRunDispatch, resolveApprovalMode, routineApprovalMode } from "@/lib/agent/dispatch";
 import { listPendingByRunTree } from "@/lib/approvals";
-import type { Approval } from "@agent/shared";
+import type { Approval, PermissionMode } from "@agent/shared";
+import {
+  DEFAULT_PERMISSION_MODE,
+  PermissionModeSchema,
+} from "@agent/shared/mcp";
 import { updateRun } from "@/lib/agent/runs";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { syncRunTask } from "@/lib/work-tasks/run-sync";

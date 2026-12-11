@@ -283,8 +283,8 @@ describe("the routine's own mode", () => {
       source("lib/agent/execute.ts"),
       /approvalMode = routineApprovalMode\(mode\)/,
     );
-    // The queue mode reaches the graph through the Inngest event.
-    assert.match(source("lib/inngest/events.ts"), /"gate" \| "deny" \| "queue"/);
+    // The queue mode is defined in the shared dispatch module.
+    assert.match(source("lib/agent/dispatch.ts"), /"gate" \| "deny" \| "queue"/);
   });
 });
 

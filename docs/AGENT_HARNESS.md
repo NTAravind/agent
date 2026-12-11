@@ -86,8 +86,8 @@ async function dispatchRun(input: {
 | Trigger | Event / path | Notes |
 |---|---|---|
 | Routine tick | `routine/tick` → `agent/run.requested` | A **work task first**, then the run (`work_task_id`); unique `(routine_id, scheduled_for)`; the routine's own `approvalMode` (`queue` / `deny`) |
-| Approval decision | `approval/decided` | `resumeAgentRun` + `Command({ resume })` |
-| Pause resume / wake | `run/resumed` | `invoke(null)` from checkpoint |
+| Approval decision | `approval/decided` | `resumeAfterApproval()` dispatches by run kind (supervisor graph vs single-agent graph), resumes with `Command({ resume })`; then resumes the parked group parent if the decided run was a group child |
+| Pause resume / wake | `run/resumed` | `resumeExecution()` reconciles task state, restores `awaiting_approval` if paused while parked on an undecided approval, reapplies routine approval mode, then continues via `executeRun({ resume: true })` (graph resumes from checkpoint) |
 | Group parent after child | `resumeGroupParentForChild` | Parent stays parked while the child is on an approval |
 | Model tool call | `start_background_run` → `agent/run.requested` | Creates a `work_tasks` row + a durable run; the tool-call id is the client request id, so a replay returns the **same** task |
 
@@ -734,12 +734,12 @@ One live parent run per group (409). Ordinary `/api/chat` on a group thread is 4
 | API | Effect |
 |---|---|
 | `POST /api/runs/:id/pause` | `status = paused`; cascades unfinished supervisor children |
-| `POST /api/runs/:id/resume` | `run/resumed` → `beginResume` (`paused → running`) → `executeRun({ resume: true })` |
+| `POST /api/runs/:id/resume` | emits `run/resumed` → Inngest `run-resume` calls `resumeExecution()`; it reconciles task state, restores `awaiting_approval` if paused while parked on undecided approval, reapplies routine approval mode, then runs `executeRun({ resume: true })` (checkpoint resume; `beginResume()` flips paused→running inside the graph resume path) |
 | `POST /api/runs/:id/cancel` | terminal; resume is a no-op |
 | `POST /api/agents/:id/sleep` | `agents.sleeping`; pauses active runs; new runs 409 |
 | `POST /api/agents/:id/wake` | clears flag; re-emits `run/resumed` including supervisors waiting on children |
 
-`beginResume` is re-entrant: concurrent resume paths may already have flipped to `running`.
+`beginResume()` is re-entrant: concurrent resume paths may already have flipped to `running`.
 
 ---
 
@@ -798,12 +798,12 @@ Defined in `apps/api/lib/inngest/events.ts`:
 | Event | Function | Job |
 |---|---|---|
 | `agent/run.requested` | `agent-run` | `executeRun` |
-| `approval/decided` | `approval-resume` | `resumeAgentRun` + parent resume |
-| `run/resumed` | `run-resumed` | `resumeExecution` |
+| `approval/decided` | `approval-resume` | `resumeAfterApproval()` (dispatches supervisor vs single-agent by run kind) + resume parked group parent if child |
+| `run/resumed` | `run-resume` | `resumeExecution()` |
 | `chat/completed` | `chat-completed-memory` | `extractMemories` |
 | `vault/changed` | `vault-changed-sync` | notes + skills index |
 | `dashboard/refresh.requested` | dashboard worker | no LLM; mapped sources only |
-| crons | `routine/tick`, `reminder/tick` | schedule / push |
+| crons | `routine/tick`, `reminder/tick`, `approval-sweep` | schedule / push / expire-sweep batches + workspace purge |
 
 ---
 

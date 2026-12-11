@@ -3,7 +3,7 @@ import { Dimensions, StyleSheet } from 'react-native';
 import { useGlobalSearchParams, usePathname, useRouter } from 'expo-router';
 import { Tabs, TabList, TabSlot, TabTrigger } from 'expo-router/ui';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { FileText, MessageSquare, MoreHorizontal, Sun, Users } from 'lucide-react-native';
+import { FileText, LayoutDashboard, MessageSquare, MoreHorizontal, Users } from 'lucide-react-native';
 
 import { TabButton } from '@/components/tab-button';
 import { useSession } from '@/lib/session';
@@ -13,7 +13,7 @@ import { colors, radius, shadow } from '@/theme';
  * Pill-Shaped Floating Navigation Dock conforming to design.md:
  * - Direct child of <Tabs> so Expo Router's trigger discovery parses all tabs.
  * - Exactly centered on all device screen widths.
- * - 5 core tabs: Chat, Agents, Today, Notes, More.
+ * - 5 core tabs: Chat, Agents, Dashboard, Notes, More.
  * - Seamlessly hidden when inside deep chat threads or sub-screens.
  */
 export default function TabsLayout() {
@@ -42,7 +42,8 @@ export default function TabsLayout() {
       pathname === '/chat' ||
       pathname === '/agents' ||
       pathname === '/notes' ||
-      pathname === '/more');
+      pathname === '/more' ||
+      pathname.startsWith('/dashboards'));
 
   const screenWidth = Dimensions.get('window').width;
   const dockWidth = Math.min(screenWidth - 32, 380);
@@ -68,8 +69,8 @@ export default function TabsLayout() {
         <TabTrigger name="agents" href="/agents" asChild>
           <TabButton icon={Users} label="Agents" />
         </TabTrigger>
-        <TabTrigger name="today" href="/" asChild>
-          <TabButton icon={Sun} label="Today" />
+        <TabTrigger name="dashboard" href="/" asChild>
+          <TabButton icon={LayoutDashboard} label="Dashboard" />
         </TabTrigger>
         <TabTrigger name="notes" href="/notes" asChild>
           <TabButton icon={FileText} label="Notes" />

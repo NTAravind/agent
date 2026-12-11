@@ -87,13 +87,13 @@ export default function ThreadsScreen() {
       router.push({
         pathname: '/groups/[id]',
         params: { id: thread.group_id, threadId: thread.id },
-      });
+      } as never);
       return;
     }
     router.push({
       pathname: '/chat',
       params: { threadId: thread.id, agentId: thread.agent_id ?? undefined },
-    });
+    } as never);
   };
 
   const handleDelete = useCallback((thread: Thread) => {

@@ -9,7 +9,6 @@ import {
   FlatList,
   KeyboardAvoidingView,
   Pressable,
-  StyleSheet,
   Text,
   View,
   type NativeScrollEvent,
@@ -830,7 +829,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
                 onPress={() => {
                   const target = params.agentId ?? agentId;
                   if (target) {
-                    router.push({ pathname: '/agents/[id]', params: { id: target } });
+                    router.push({ pathname: '/agents/[id]', params: { id: target } } as never);
                   }
                 }}
                 accessibilityRole="button"
@@ -893,7 +892,6 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
             </Pressable>
           )
         }
-        center={isAgentContext ? null : <ModelPicker models={models} selectedId={modelId} onSelect={setModelId} />}
         right={
           isAgentContext ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -945,7 +943,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
               <Pressable
                 onPress={() => {
                   if (agentId) {
-                    router.push({ pathname: '/agents/[id]', params: { id: agentId } });
+                    router.push({ pathname: '/agents/[id]', params: { id: agentId } } as never);
                   }
                 }}
                 accessibilityRole="button"
@@ -997,34 +995,6 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
           )
         }
       />
-
-      {/* Model picker pill under header when in agent context */}
-      {isAgentContext && (
-        <View
-          style={{
-            paddingHorizontal: 16,
-            paddingVertical: 8,
-            backgroundColor: colors.background,
-            borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: colors.divider,
-          }}
-        >
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              backgroundColor: colors.surface,
-              borderRadius: radius.card,
-              paddingHorizontal: 14,
-              paddingVertical: 8,
-            }}
-          >
-            <Text style={{ fontSize: 15, color: colors.textSecondary }}>Model</Text>
-            <ModelPicker models={models} selectedId={modelId} onSelect={setModelId} />
-          </View>
-        </View>
-      )}
 
       {loadingHistory ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.background }}>
@@ -1134,7 +1104,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
                 agent={message.role === 'assistant' ? activeAgent : null}
                 runId={runId}
                 onViewTask={(id) => {
-                  router.push({ pathname: '/run', params: { id } });
+                  router.push({ pathname: '/run', params: { id } } as never);
                 }}
                 onViewWorkTask={(workTaskId) => {
                   router.push({ pathname: '/work-tasks/[id]', params: { id: workTaskId } } as never);
@@ -1167,7 +1137,7 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
                   run={run}
                   detail={run.id === primaryActiveRunId ? liveRunDetail : null}
                   onViewTask={(id) => {
-                    router.push({ pathname: '/run', params: { id } });
+                    router.push({ pathname: '/run', params: { id } } as never);
                   }}
                 />
               ))}
@@ -1182,13 +1152,19 @@ function ChatSession({ params }: { params: ChatRouteParams }) {
         />
       )}
 
-      {/* Composer: pinned at the bottom; the agent picker only shows in the
-          free-chat context (in agent context the agent is fixed by the header) */}
-      <View style={{ paddingHorizontal: 12, paddingTop: 4, paddingBottom: composerBottomPadding }}>
+      <View style={{ paddingHorizontal: 12, paddingTop: 4, paddingBottom: composerBottomPadding, gap: 8 }}>
         {!isAgentContext && (
           <AgentPicker agents={agents} selectedId={agentId} onSelect={setAgentId} />
         )}
         <Composer
+          modelPicker={
+            <ModelPicker
+              models={models}
+              selectedId={modelId}
+              onSelect={setModelId}
+              variant="composer"
+            />
+          }
           value={input}
           onChangeText={setInput}
           onSend={() => void handleSend()}

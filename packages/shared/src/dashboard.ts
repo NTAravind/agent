@@ -23,6 +23,7 @@ export const DashboardWidgetTypeSchema = z.enum([
   "markdown",
   "image",
 ]);
+export type DashboardWidgetType = z.infer<typeof DashboardWidgetTypeSchema>;
 
 export const DashboardWidgetSchema = z.object({
   id: z.string().uuid().optional(),
@@ -126,19 +127,61 @@ export const DashboardCreateSchema = dashboardContentSchema
   .superRefine(checkDashboardBytes);
 export type DashboardCreate = z.infer<typeof DashboardCreateSchema>;
 
-export const DashboardUpdateSchema = z.object({
+export const DashboardIdSchema = z.string().uuid();
+
+export const UpdateWidgetSchema = z.object({
+  widgetId: z.string().uuid(),
+  type: DashboardWidgetTypeSchema.optional(),
+  title: z.string().min(1).max(200).optional(),
+  config: z.unknown().optional(),
+  dataSource: CanvasDataSourceSchema.nullable().optional(),
+  position: z.object({
+    x: z.number().int().min(0).max(11),
+    y: z.number().int().min(0).max(1000),
+  }).optional(),
+  size: z.object({
+    width: z.number().int().min(1).max(12),
+    height: z.number().int().min(1).max(20),
+  }).optional(),
+}).refine((value) => Object.keys(value).length > 1, "Provide at least one widget field to update.");
+
+/** Updates to dashboard metadata (title, description, layout). */
+export const DashboardUpdatesSchema = z.object({
   title: dashboardContentSchema.shape.title.optional(),
   description: dashboardContentSchema.shape.description,
-  createdByAgentId: dashboardContentSchema.shape.createdByAgentId,
+  layout: DashboardLayoutSchema.optional(),
+}).refine((value) => Object.keys(value).length > 0, "Provide at least one dashboard field to update.")
+  .superRefine(checkGridBounds);
+
+export const AddWidgetSchema = z.object({
+  dashboardId: z.string().uuid(),
+  widget: DashboardWidgetSchema,
+});
+export type AddWidget = z.infer<typeof AddWidgetSchema>;
+
+/** Direct dashboard update fields for API route (PUT /api/dashboards/:id). */
+export const DashboardApiUpdateSchema = z.object({
+  title: dashboardContentSchema.shape.title.optional(),
+  description: dashboardContentSchema.shape.description,
+  createdByAgentId: dashboardContentSchema.shape.createdByAgentId.optional(),
   layout: DashboardLayoutSchema.optional(),
   widgets: DashboardWidgetsSchema.optional(),
 })
   .refine((value) => Object.keys(value).length > 0, "Provide at least one dashboard field to update.")
   .superRefine(checkGridBounds)
   .superRefine(checkDashboardBytes);
+export type DashboardApiUpdate = z.infer<typeof DashboardApiUpdateSchema>;
+
+/** The input for the update_dashboard tool */
+export const DashboardUpdateSchema = z.object({
+  dashboardId: z.string().uuid(),
+  updates: DashboardUpdatesSchema,
+});
 export type DashboardUpdate = z.infer<typeof DashboardUpdateSchema>;
 
-export const DashboardIdSchema = z.string().uuid();
+/** Type alias for internal use - the format expected by updateDashboard. */
+export type DashboardUpdateInput = DashboardApiUpdate;
+
 export const DashboardVersionRestoreSchema = z.object({
   version: z.number().int().min(1),
 });

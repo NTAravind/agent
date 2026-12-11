@@ -154,7 +154,7 @@ export async function getApprovalsInbox(
       ttlRemainingMs: ttlRemaining(expiresAt, now),
       pendingCount: batchRows.length,
       // The very view the existing batch card renders — never a fork of it.
-      batch: buildBatchView({ batchId, rows: batchRows }),
+      batch: buildBatchView({ batchId, rows: batchRows, now }),
       approval: null,
     });
   }

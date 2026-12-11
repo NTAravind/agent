@@ -738,7 +738,7 @@ describe("the batch endpoints (source)", () => {
 
   it("resumes the run only when the request closed the batch", () => {
     assert.ok(route.includes("if (outcome.resume)"));
-    assert.equal((route.match(/approvalDecided\.create\(/g) ?? []).length, 1);
+    assert.equal((route.match(/enqueueApprovalResume\(/g) ?? []).length, 1);
     assert.ok(route.includes("updateRun(outcome.runId, { status: \"running\" })"));
   });
 

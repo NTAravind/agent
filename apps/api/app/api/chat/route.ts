@@ -30,8 +30,7 @@ import {
 import { denyApprovalGrant } from "@/lib/chat/approval-grant";
 import { createChatStream } from "@/lib/chat/stream";
 import { buildSystemPrompt } from "@/lib/chat/system-prompt";
-import { inngest } from "@/lib/inngest/client";
-import { chatCompleted } from "@/lib/inngest/events";
+import { enqueueChatCompleted } from "@/lib/jobs";
 import { buildKnowledgeTools } from "@/lib/tools/knowledge";
 import { buildWebTools } from "@/lib/tools/web-tools";
 import { DEFAULT_FALLBACK_ORDER, DEFAULT_MODEL_ID, findRegistryEntry } from "@/lib/models";
@@ -365,15 +364,13 @@ async function handleChatPost(request: Request, requestStartedAt: number) {
         // memory extraction once the tool has run or was denied.
         if (hasPendingToolApproval(assistant)) return;
 
-        // Memory extraction runs in the background (Inngest), never in the request.
+        // Memory extraction runs in the background, never in the request.
         try {
-          await inngest.send(
-            chatCompleted.create({
-              threadId: threadId!,
-              userId: user.id,
-              messageId: assistant.id,
-            }),
-          );
+          await enqueueChatCompleted({
+            threadId: threadId!,
+            userId: user.id,
+            messageId: assistant.id,
+          });
         } catch (error) {
           console.warn("[chat] could not queue memory extraction:", error);
         }

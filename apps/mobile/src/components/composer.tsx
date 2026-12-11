@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, type ReactNode } from 'react';
 import type { AgentSummary } from '@agent/shared';
 import {
   Modal,
@@ -53,6 +53,7 @@ type Props = {
   agentName?: string;
   isTaskActive?: boolean;
   onPause?: () => void | Promise<void>;
+  modelPicker?: ReactNode;
 };
 
 /**
@@ -90,6 +91,7 @@ export function Composer({
   agentName = 'Agent',
   isTaskActive,
   onPause,
+  modelPicker,
 }: Props) {
   const [uploading, setUploading] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -278,88 +280,86 @@ export function Composer({
         </View>
       ) : null}
 
-      {/* Main Composer Bar */}
-      <View style={styles.composerBar}>
-        {/* Round + Button (44, surfaceRaised, floating shadow) */}
-        {showAttachments && (
-          <Pressable
-            onPress={() => setMenuOpen(!menuOpen)}
-            disabled={uploading || disabled}
-            accessibilityRole="button"
-            accessibilityLabel="Add attachment"
-            style={({ pressed }) => [
-              styles.plusButton,
-              shadow.floating,
-              { opacity: pressed ? 0.6 : 1 },
-            ]}
-          >
-            <SymbolIcon icon={Plus} size={22} color={colors.textPrimary} strokeWidth={1.75} />
-          </Pressable>
-        )}
+      {/* Main Composer Card */}
+      <View style={styles.composerCard}>
+        <TextInput
+          style={styles.textInput}
+          placeholder={inputPlaceholder}
+          placeholderTextColor={colors.textSecondary}
+          value={value}
+          onChangeText={onChangeText}
+          editable={!disabled}
+          multiline={false}
+          returnKeyType="send"
+          onSubmitEditing={() => {
+            if (canSend) onSend();
+          }}
+        />
 
-        {/* Pill Text Field (surfaceRaised, floating shadow, height 52) */}
-        <View style={[styles.fieldPill, shadow.floating]}>
-          <TextInput
-            style={styles.textInput}
-            placeholder={inputPlaceholder}
-            placeholderTextColor={colors.textSecondary}
-            value={value}
-            onChangeText={onChangeText}
-            editable={!disabled}
-            multiline={false}
-            returnKeyType="send"
-            onSubmitEditing={() => {
-              if (canSend) onSend();
-            }}
-          />
-
-          {/* Right inside the field: mic button — disabled until a real
-              transcription path exists (no simulated recording). */}
-          <Pressable
-            disabled
-            accessibilityRole="button"
-            accessibilityLabel="Voice input"
-            accessibilityHint="Voice input isn't available yet"
-            accessibilityState={{ disabled: true }}
-            hitSlop={6}
-            style={styles.micButton}
-          >
-            <SymbolIcon icon={Mic} size={18} color={colors.textTertiary} strokeWidth={1.75} />
-          </Pressable>
-        </View>
-
-        {/* Next to it round button (40x40, primary fill with white icon):
-            - Pause button when an agent is carrying out the task
-            - Send button (ArrowUp) when user typed text */}
-        {(isCarryingOutTask || hasText) && (
-          <Pressable
-            onPress={() => {
-              if (isCarryingOutTask) {
-                void onPause?.();
-              } else if (canSend) {
-                hapticTap();
-                onSend();
-              }
-            }}
-            disabled={!isCarryingOutTask && !canSend}
-            accessibilityRole="button"
-            accessibilityLabel={isCarryingOutTask ? 'Pause task' : 'Send message'}
-            accessibilityHint={isCarryingOutTask ? "Pauses the agent's current task" : 'Sends your message'}
-            accessibilityState={{ disabled: !isCarryingOutTask && !canSend }}
-            hitSlop={2}
-            style={({ pressed }) => [
-              styles.sendButton,
-              shadow.floating,
-              { opacity: pressed ? 0.6 : isCarryingOutTask || canSend ? 1 : 0.5 },
-            ]}
-          >
-            {isCarryingOutTask ? (
-              <SymbolIcon icon={Pause} size={18} color={colors.onPrimary} strokeWidth={2.5} />
-            ) : (
-              <SymbolIcon icon={ArrowUp} size={20} color={colors.onPrimary} strokeWidth={2.5} />
+        <View style={styles.composerActions}>
+          <View style={styles.composerLeftActions}>
+            {showAttachments && (
+              <Pressable
+                onPress={() => setMenuOpen(!menuOpen)}
+                disabled={uploading || disabled}
+                accessibilityRole="button"
+                accessibilityLabel="Add attachment"
+                hitSlop={4}
+                style={({ pressed }) => [
+                  styles.plusButton,
+                  { opacity: pressed ? 0.6 : 1 },
+                ]}
+              >
+                <SymbolIcon icon={Plus} size={18} color={colors.textPrimary} strokeWidth={1.75} />
+              </Pressable>
             )}
-          </Pressable>
-        )}
+            {modelPicker}
+          </View>
+
+          <View style={styles.composerRightActions}>
+            {/* Mic button — disabled until a real transcription path exists */}
+            <Pressable
+              disabled
+              accessibilityRole="button"
+              accessibilityLabel="Voice input"
+              accessibilityHint="Voice input isn't available yet"
+              accessibilityState={{ disabled: true }}
+              hitSlop={6}
+              style={styles.micButton}
+            >
+              <SymbolIcon icon={Mic} size={18} color={colors.textSecondary} strokeWidth={1.75} />
+            </Pressable>
+
+            {(isCarryingOutTask || hasText) && (
+              <Pressable
+                onPress={() => {
+                  if (isCarryingOutTask) {
+                    void onPause?.();
+                  } else if (canSend) {
+                    hapticTap();
+                    onSend();
+                  }
+                }}
+                disabled={!isCarryingOutTask && !canSend}
+                accessibilityRole="button"
+                accessibilityLabel={isCarryingOutTask ? 'Pause task' : 'Send message'}
+                accessibilityHint={isCarryingOutTask ? "Pauses the agent's current task" : 'Sends your message'}
+                accessibilityState={{ disabled: !isCarryingOutTask && !canSend }}
+                hitSlop={4}
+                style={({ pressed }) => [
+                  styles.sendButton,
+                  { opacity: pressed ? 0.6 : isCarryingOutTask || canSend ? 1 : 0.5 },
+                ]}
+              >
+                {isCarryingOutTask ? (
+                  <SymbolIcon icon={Pause} size={16} color={colors.onPrimary} strokeWidth={2.5} />
+                ) : (
+                  <SymbolIcon icon={ArrowUp} size={18} color={colors.onPrimary} strokeWidth={2.5} />
+                )}
+              </Pressable>
+            )}
+          </View>
+        </View>
       </View>
     </View>
   );
@@ -462,48 +462,60 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     fontWeight: '500',
   },
-  composerBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-  },
-  plusButton: {
-    width: 44,
-    height: 44,
-    borderRadius: radius.pill,
+  composerCard: {
+    borderRadius: radius.card,
     backgroundColor: colors.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  fieldPill: {
-    flex: 1,
-    height: 52,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingLeft: 18,
-    paddingRight: 8,
+    paddingHorizontal: 14,
+    paddingTop: 14,
+    paddingBottom: 12,
+    gap: 12,
   },
   textInput: {
-    flex: 1,
     fontSize: 17,
     lineHeight: 22,
     color: colors.textPrimary,
     paddingVertical: 0,
-    marginRight: 6,
+    paddingHorizontal: 4,
+  },
+  composerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space.sm,
+  },
+  composerLeftActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.sm,
+    flex: 1,
+    minWidth: 0,
+  },
+  composerRightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.xs,
+    flexShrink: 0,
+  },
+  plusButton: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.divider,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   micButton: {
     width: 36,
     height: 36,
     borderRadius: radius.pill,
-    backgroundColor: colors.surfaceRaised,
     alignItems: 'center',
     justifyContent: 'center',
   },
   sendButton: {
-    width: 40,
-    height: 40,
+    width: 36,
+    height: 36,
     borderRadius: radius.pill,
     backgroundColor: colors.primary,
     alignItems: 'center',

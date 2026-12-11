@@ -1,4 +1,4 @@
-import { AgentPatchSchema } from "@agent/shared";
+import { AgentPatchSchema, PermissionModeSchema } from "@agent/shared";
 
 import { requireUser, toErrorResponse } from "@/lib/auth";
 import {
@@ -13,7 +13,7 @@ import { zodMessage } from "@/lib/zod-error";
 
 /**
  * PATCH /api/agents/:id — update the caller's agent (name, role,
- *        instructions, model + fallback order, avatar, isSupervisor).
+ *        instructions, model + fallback order, avatar, isSupervisor, permissionMode).
  * DELETE /api/agents/:id — remove it. MCP attachments/permissions cascade;
  *        runs and threads keep their history (the agent link goes stale and
  *        renders with the default avatar).
@@ -52,7 +52,7 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
       .select(AGENT_COLUMNS)
       .eq("id", id)
       .eq("user_id", user.id)
-      .maybeSingle();
+      .single(); // Use single() to get the full row including config
     if (fetchError) throw new Error(`Could not read agent: ${fetchError.message}`);
     if (!existing) return notFound();
 
@@ -73,6 +73,21 @@ export async function PATCH(request: Request, ctx: { params: Promise<{ id: strin
     if (patch.fallbackModels !== undefined) update.fallback_models = patch.fallbackModels;
     if (patch.avatar !== undefined) update.avatar = storedAvatar(patch.avatar);
     if (patch.isSupervisor !== undefined) update.is_supervisor = patch.isSupervisor;
+
+    // Handle permissionMode stored in config jsonb
+    if (patch.permissionMode !== undefined) {
+      // Validate permissionMode
+      const permissionModeParsed = PermissionModeSchema.safeParse(patch.permissionMode);
+      if (!permissionModeParsed.success) {
+        return Response.json(
+          { error: { code: "bad_request", message: "Invalid permissionMode value." } },
+          { status: 400 },
+        );
+      }
+      const currentConfig = (current.config ?? {}) as Record<string, unknown>;
+      update.config = { ...currentConfig, permissionMode: permissionModeParsed.data };
+    }
+
     if (Object.keys(update).length === 0) {
       return Response.json({ agent: await toPublicAgent(current) });
     }

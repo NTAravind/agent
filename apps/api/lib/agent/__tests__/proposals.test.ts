@@ -10,6 +10,7 @@ import type { ProposedAction } from "@agent/shared";
 import { approvalInputDigest } from "@/lib/approval-digest";
 import type { ApprovalGateStore } from "@/lib/approval-gate";
 import { makeToolNodes } from "@/lib/agent/graph";
+import type { RunContextRow } from "@/lib/agent/runs";
 import {
   MAX_PROPOSALS_PER_ROOT,
   acceptProposals,
@@ -423,6 +424,18 @@ describe("the child's gate round (step 7)", () => {
       },
     };
 
+    const mockLoadContext = (): RunContextRow =>
+      ({
+        id: CHILD_RUN,
+        user_id: USER,
+        status: "in_progress",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        agent_id: "agent-1",
+        input: null,
+        last_error: null,
+      } as unknown as RunContextRow);
+
     const { toolGateNode } = makeToolNodes({
       runId: CHILD_RUN,
       userId: USER,
@@ -431,6 +444,7 @@ describe("the child's gate round (step 7)", () => {
       approvalMode: "deny",
       workTaskId: USER_TASK,
       gateStore: store,
+      loadContext: mockLoadContext(),
     });
 
     // The node returning at all proves the run kept going: a park would

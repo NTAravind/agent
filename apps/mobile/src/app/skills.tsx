@@ -95,7 +95,7 @@ export default function SkillsScreen() {
             >
               {index > 0 ? <HairlineDivider inset={56} /> : null}
               <Pressable
-                onPress={() => router.push({ pathname: '/skills/[id]', params: { id: skill.id } })}
+                onPress={() => router.push({ pathname: '/skills/[id]', params: { id: skill.id } } as never)}
                 accessibilityRole="button"
                 accessibilityLabel={`Open ${skill.name}`}
                 style={({ pressed }) => [

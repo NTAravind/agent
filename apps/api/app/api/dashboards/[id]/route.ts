@@ -1,4 +1,4 @@
-import { DashboardIdSchema, DashboardUpdateSchema } from "@agent/shared";
+import { DashboardIdSchema, DashboardApiUpdateSchema } from "@agent/shared";
 
 import { requireUser, toErrorResponse } from "@/lib/auth";
 import { deleteDashboard, getDashboard, updateDashboard } from "@/lib/dashboards";
@@ -30,7 +30,7 @@ export async function PUT(request: Request, context: RouteContext) {
     if (!DashboardIdSchema.safeParse(id).success) {
       return Response.json({ error: { code: "bad_request", message: "Invalid dashboard id." } }, { status: 400 });
     }
-    const parsed = DashboardUpdateSchema.safeParse(await request.json().catch(() => null));
+    const parsed = DashboardApiUpdateSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
       return Response.json({ error: { code: "invalid_spec", message: zodMessage(parsed.error) } }, { status: 400 });
     }

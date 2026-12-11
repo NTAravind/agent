@@ -311,6 +311,147 @@ export async function loadAgentMcpTools(userId: string, agentId: string | null):
   return runtime;
 }
 
+/**
+ * Represents an MCP attachment with its connection status.
+ * Used for integration mode to show connection prompts for disconnected tools.
+ */
+export type AgentMcpAttachment = {
+  /** Namespaced tool name */
+  name: string;
+  /** The MCP connection that needs to be established */
+  connectionId: string;
+  /** Slug of the MCP server (for display) */
+  serverSlug: string;
+  /** Human-readable server name (for UI) */
+  serverName: string;
+  /** Author OAuth authorization URL (if applicable) */
+  authorizeUrl?: string | null;
+  /** Connection status: "connected", "pending", "expired", "error", "disconnected" */
+  status: string;
+  /** External tool id */
+  externalToolId: string;
+};
+
+/**
+ * Loads ALL agent MCP attachments (not just connected ones) with their
+ * connection statuses. Used for integration mode to detect disconnected tools.
+ *
+ * Returns attachments that exist but are not currently connected, along with
+ * connection details needed to prompt the user to connect.
+ */
+export async function loadAgentMcpAttachments(
+  userId: string,
+  agentId: string | null,
+): Promise<AgentMcpAttachment[]> {
+  if (!agentId) return [];
+
+  const admin = supabaseAdmin();
+
+  // 1. Enabled attachments for this agent
+  const { data: attachments, error: attachError } = await admin
+    .from("agent_mcp_servers")
+    .select("id, user_mcp_connection_id, enabled")
+    .eq("agent_id", agentId)
+    .eq("enabled", true);
+  if (attachError || !attachments?.length) return [];
+
+  const connectionIds = attachments.map((row) => row.user_mcp_connection_id as string);
+
+  // 2. Load ALL connections (not just connected ones) with their statuses
+  const { data: connections, error: connError } = await admin
+    .from("user_mcp_connections")
+    .select(
+      "id, mcp_server_id, status, auth_type, metadata, provider_connection_id",
+    )
+    .eq("user_id", userId)
+    .in("id", connectionIds);
+  if (connError || !connections?.length) return [];
+
+  const connectionById = new Map(
+    (connections as ConnectionRow[]).map((row) => [row.id, row]),
+  );
+
+  // 3. Get server details
+  const serverIds = [...new Set(connections.map((c) => c.mcp_server_id))];
+  const { data: servers, error: serverError } = await admin
+    .from("mcp_servers")
+    .select("id, slug, name, provider, is_verified")
+    .in("id", serverIds);
+  if (serverError || !servers?.length) return [];
+
+  const serverById = new Map((servers as ServerRow[]).map((row) => [row.id, row]));
+
+  // 4. Get tools for each server
+  const { data: toolRows, error: toolError } = await admin
+    .from("mcp_tools")
+    .select(
+      "id, mcp_server_id, external_tool_id, name, description, input_schema, risk_level, approval_required_default, enabled",
+    )
+    .in("mcp_server_id", serverIds)
+    .eq("enabled", true);
+  if (toolError || !toolRows?.length) return [];
+
+  // Build the attachment list
+  const attachmentsList: AgentMcpAttachment[] = [];
+  const usedNames = new Set<string>();
+
+  for (const toolRow of toolRows as Array<{
+    id: string;
+    mcp_server_id: string;
+    external_tool_id: string;
+    name: string;
+    description: string;
+    input_schema: Record<string, unknown>;
+    risk_level: "low" | "medium" | "high";
+    approval_required_default: boolean;
+    enabled: boolean;
+  }>) {
+    // Find the connection for this tool's server
+    const serverId = toolRow.mcp_server_id;
+    const server = serverById.get(serverId);
+    const attachment = attachments.find((a) => a.id === serverId);
+    if (!server || !attachment) continue;
+
+    const connection = connectionById.get(attachment.user_mcp_connection_id as string);
+    if (!connection) continue;
+
+    // Skip already connected tools (they're in the regular runtime)
+    if (connection.status === "connected") continue;
+
+    // Build namespaced tool name (same logic as loadAgentMcpTools)
+    const slug = server.slug.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "") || "server";
+    const toolPart = toolRow.external_tool_id.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "") || "tool";
+    let name = `mcp_${slug}_${toolPart}`.slice(0, 60);
+    if (!/^[a-zA-Z_]/.test(name)) name = `mcp_${name}`.slice(0, 60);
+    if (usedNames.has(name)) {
+      const hash = createHash("sha256").update(`${server.slug}:${toolRow.external_tool_id}`).digest("hex").slice(0, 6);
+      name = `mcp_${name}_${hash}`.slice(0, 60);
+    }
+    usedNames.add(name);
+
+    // Determine authorize URL based on connection type
+    let authorizeUrl: string | null = null;
+    if (connection.auth_type === "oauth2") {
+      authorizeUrl = connection.metadata?.authorize_url as string | null ?? null;
+    } else if (connection.provider_connection_id) {
+      // Composio or other provider-managed connections
+      authorizeUrl = connection.metadata?.authorize_url as string | null ?? null;
+    }
+
+    attachmentsList.push({
+      name,
+      connectionId: connection.id,
+      serverSlug: server.slug,
+      serverName: server.name,
+      authorizeUrl,
+      status: connection.status,
+      externalToolId: toolRow.external_tool_id,
+    });
+  }
+
+  return attachmentsList;
+}
+
 /** Resolves the run's agent and loads its MCP runtime (null agent → empty). */
 export async function loadMcpToolsForRun(runId: string, userId: string): Promise<McpToolRuntime> {
   const { data: run } = await supabaseAdmin()

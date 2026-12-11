@@ -16,9 +16,12 @@
 ## 2. Components
 - **Expo client:** chat, canvas renderer, notes, agents, groups, MCP store, approvals. Holds only the user session.
 - **Next.js API:** authenticates JWT, runs short chats, enqueues Inngest events, serves data endpoints.
-- **Agent runtime:** LangGraph graph per agent; Postgres checkpointer; tools = built-in + MCP.
+- **Agent runtime:** LangGraph graph per agent; Postgres checkpointer; tools = built-in + MCP. Dispatch selects group/supervisor/single-agent graphs; delegated children run in deny mode and produce proposals instead of parking.
 - **Group runtime:** a separate checkpointed `route → agent_turn → route → … → finalize` graph that runs member turns as sequential child runs of the existing single-agent graph. It does not replace or modify the Supervisor graph.
-- **Inngest functions:** run graphs in durable steps, cron monitors, memory extraction, vault sync, canvas refresh.
+- **Work tasks:** durable goal records behind runs (`work_tasks`) with a single status writer/reconciler (`lib/work-tasks/status.ts`, `run-sync.ts`). Runs may link to a task (`agent_runs.work_task_id`); routine occurrences create a task first, then the run.
+- **Workspace:** per-user task/run workspace files in private Supabase Storage + `workspace_files` rows. Runs write temp text files via `ws_*` tools; end-of-run Review Files produces a batch approval (`workspace_keep_file`) to keep/discard into artifacts.
+- **Bot views:** read-model endpoints aggregate Bot overview, task list/detail, approvals inbox, and workspace files for the UI (service-role reads scoped by `user_id`).
+- **Inngest functions:** run graphs in durable steps, cron monitors, memory extraction, vault sync, canvas/dashboard refresh, reminders, routine ticks.
 - **Supabase:** system of record for chats, runs, groups, canvases, MCP config; index for notes.
 - **Web provider dashboard:** Supabase-authenticated control surface; provider catalog fetches happen server-side and catalog availability is persisted in Supabase.
 - **Vault (GitHub):** source of truth for notes.
@@ -33,16 +36,18 @@
 
 ### 3.2 Long/background task
 1. Chat or button creates `agent_runs` row (`queued`) and sends `agent/run.requested`. A client-supplied `idempotency-key` (UUID) makes the start retry-safe: the key is unique per user, and a repeated request is answered with the run that already owns it instead of starting a second task.
-2. Inngest function executes graph node-by-node in `step.run`s; each node writes `run_events`.
-3. App polls or subscribes (Supabase Realtime, verify) to `run_events` for a live timeline.
-4. The answer is written to the run row first (a strict write), then a separate idempotent step publishes it into the conversation (message id = run id). A failed publish is retried instead of silently dropped, and it never re-runs the agent.
+2. `executeRun` dispatches by run kind: group parent → group graph; group-member child → single-agent graph (even if the member is a supervisor); supervisor → supervisor graph; otherwise single-agent graph. A delegated child always runs in approval `deny` mode (sensitive calls become proposals, never parks); group-member turns keep the caller's mode; routine-fired runs resolve `queue`/`deny` from the routine.
+3. Inngest executes the run in durable steps (`run-agent` for ordinary/group/member runs, supervisor handler for supervisor runs), appending `run_events`. On `approval/decided` it resumes the right graph (supervisor decisions resume the supervisor graph; others resume the single-agent graph). On `run/resumed` it reconciles the work task first, then restores `awaiting_approval` if an undecided approval is still parked; otherwise it continues from the checkpoint.
+4. The answer is written to the run row first (a strict write). A separate idempotent step publishes the visible root ordinary-run transcript into the conversation (message id = run id); group/child/routine runs keep their own transcript paths. A failed publish is retried instead of silently dropped, and it never re-runs the agent.
 5. A task started on an existing thread continues that conversation: the server snapshots the earlier turns (bounded) into `agent_runs.thread_context` and the graph renders them into the plan and act prompts.
+6. The run lifecycle is bridged to a durable `work_task` when present (`start/park/resume/success/failure/cancel` → `syncRunTask`). Task sync is best-effort and never blocks the run path; success sync only moves undecided states so a lead/user decision taken during finishing is not overwritten.
 
 ### 3.3 Human approval
-1. Durable runs use the graph gate: a tool flagged `requires_approval` (or a graph `interrupt()`) moves the run to `awaiting_approval` and creates an `approvals` row.
-2. User taps Approve/Deny → `POST /api/approvals/:id` → Inngest event `approval/decided`; the function resumes the graph with `Command({ resume })`. The deny path lets the agent re-plan, and approvals expire after a timeout (default 24 h).
-3. Ordinary chat uses the AI SDK's inline approval flow instead. The server signs the approval request with the server-only `TOOL_APPROVAL_SECRET`; the client returns only its decision, while the server verifies the signature and approved input before executing the MCP call.
-4. The signature alone does not say *where* an approval may be used, so every issued approval also gets a server-side grant (`chat_approval_grants`): user, thread, agent, MCP connection, tool, input digest, expiry. The tool's `execute` callback consumes the grant atomically before the MCP call, so an approval is one execution — never replayed, never moved to another conversation, and never valid after expiry or after the connection changed. A denial closes the grant.
+1. Durable runs use the graph gate: a tool flagged `requires_approval` (or a graph `interrupt()`) moves the run to `awaiting_approval` and creates an `approvals` row. Approvals are bound to the exact call (`args_digest`, SHA-256 of canonical args) and are consumed after successful execution (`consumed_at`) via an execution idempotency ledger, so retries do not re-run side effects.
+2. Approval decisions: `POST /api/approvals/:id` records approve/deny and emits `approval/decided` (the run resumes; deny lets the agent re-plan). Batch items cannot be decided by the single-item route (409) — they are decided via `POST /api/approvals/batch/:batchId`, which validates the whole request atomically, requires a server-recomputed `confirm` for approve-all, marks expired items as denied, and resumes the run only when the request closed the batch.
+3. Approval surfaces: `GET /api/approvals?status=pending` lists pending approvals; `GET /api/approvals/inbox` groups pending approvals across Bots/runs as batch entries or single entries (soonest-expiry first) for the inbox UI; `GET /api/approvals/batch/:batchId` returns the batch card view (decidable items + flagged items).
+4. Ordinary chat uses the AI SDK's inline approval flow instead. The server signs the approval request with the server-only `TOOL_APPROVAL_SECRET`; the client returns only its decision, while the server verifies the signature and approved input before executing the MCP call.
+5. The signature alone does not say *where* an approval may be used, so every issued approval also gets a server-side grant (`chat_approval_grants`): user, thread, agent, MCP connection, tool, input digest, expiry. The tool's `execute` callback consumes the grant atomically before the MCP call, so an approval is one execution — never replayed, never moved to another conversation, and never valid after expiry or after the connection changed. A denial closes the grant.
 
 ### 3.4 Memory
 - Short-term: thread messages + checkpointer state.
@@ -115,6 +120,28 @@ Agents use canvases for one-off reports and visual answers. They use dashboards 
 
 ### 3.15 Agent run notifications
 Top-level, non-routine runs send an Expo push when they succeed or fail, including runs completed through approval or resume. The notification opens the run timeline. Routine runs keep their existing routine-specific push; nested supervisor/member runs do not notify separately. Push delivery is best-effort and never changes the run outcome.
+
+### 3.16 Work tasks and run sync
+1. A `work_task` is the durable goal (objective, brief/plan/caps, status, result, revision count). An `agent_runs` row is one execution attempt; runs may link via `agent_runs.work_task_id`. Tasks can form a tree (`root_task_id`, `parent_task_id`, `stage`, `depends_on`).
+2. Task status is written only by the work-task writer/reconciler (`lib/work-tasks/status.ts`): conditional transitions, idempotent no-ops, actor authority (`service`/`reconciler`/`user`/`lead`/`child`), and revision budgeting. `run-sync.ts` maps run lifecycle phases to task effects and is best-effort (never fails the run path).
+3. Routine fires create the work task first (idempotent by routine occurrence client request id), then create/dispatch the run linked to that task. Background-run tool starts (`start_background_run`) also create/reuse a task+run durably and dispatch Inngest; child/delegated runs may not start background work.
+
+### 3.17 Delegation, proposals, and batch approvals
+1. Delegated/supervisor child execution runs in approval `deny` mode. Sensitive actions are not executed inline; they are recorded as **proposals** (tool, args, canonical `args_digest`, rationale, child ids) when inside the stored ceiling and schema-valid. Proposals are deduped by `(tool, args_digest)` and capped per root task.
+2. The lead collects accepted proposals, applies safeguards (target/provenance/verification flags), and raises one digest-bound approval batch (`batch_id`) for the round. Re-entering a node reuses the existing batch (idempotent).
+3. Batch decisions are atomic and server-owned: only unflagged items can be approved/denied; verifier-flagged items are never decidable/executable; provenance/target flags may be overridden only by explicit per-item approval (approve-all excludes them). Approved calls execute in proposal order with exact stored args; execution is idempotent by approval execution key/ledger.
+4. Execution results are reported back as executed/denied/skipped/flagged counts; undecided/expired items never execute.
+
+### 3.18 Workspace files and Review Files
+1. Workspace is off by default (`WORKSPACE_BACKEND!=supabase` means no `ws_*` tools and workspace routes report disabled). When enabled, files live in private Supabase Storage bucket `workspace` under `{user_id}/{root_id}/.temp/` or `artifacts/`.
+2. `ws_write/ws_read/ws_list` are server-resolved, run-scoped tools. Writes are text-like only, size/quota-limited, content-hashed, and cannot escape the run root. Reads return untrusted-data notices; private files are only readable in a private-capable context.
+3. At run end, temp files become `pending_review` and a Review Files batch approval is raised (`workspace_keep_file`, one item per file). Keeping copies temp→artifacts, verifies hash/size, then marks kept; discarding deletes object and marks discarded. Keep is idempotent and never overwrites an existing artifact.
+4. User-facing workspace routes (`GET /api/workspace/files`, content, delete) expose only the caller's own files. Content is text-only, size-bounded, and marked untrusted; delete frees quota (object removed, row marked discarded). Other users' files are 404.
+
+### 3.19 Bot-centric read models
+1. `GET /api/agents/:id/overview` returns one bounded Bot-screen payload: current live task, stage/child progress, active specialists, recent activity (safe summaries only), pending approval count, recent finished tasks, file counts, and routine count.
+2. `GET /api/work-tasks` / `GET /api/work-tasks/:id` return task summaries and detail (tree, attempts, answer, not-executed proposals, workspace files/manifest) for the owner only.
+3. `GET /api/approvals/inbox` returns grouped pending approvals (batch or single) sorted by soonest expiry. Bot/task refs are resolved only for owned rows; missing/foreign resources render as 404/omitted refs, never cross-user data.
 
 ## 4. Security model
 - One app account; Supabase Auth accepts email/password and a database trigger rejects additional users. Every API route verifies the Supabase JWT; RLS and explicit `user_id` filters scope data.

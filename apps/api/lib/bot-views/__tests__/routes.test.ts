@@ -103,7 +103,7 @@ describe("the new routes", () => {
   it("the inbox reuses the batch view — it does not fork the card", () => {
     const inbox = source("lib/bot-views/inbox.ts");
     assert.ok(
-      inbox.includes('buildBatchView({ batchId, rows: batchRows })'),
+      inbox.includes('buildBatchView({ batchId, rows: batchRows, now })'),
       "the entry carries the very view the existing batch card renders",
     );
     assert.ok(

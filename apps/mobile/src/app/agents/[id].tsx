@@ -294,7 +294,7 @@ export default function AgentDetailScreen() {
 
   const openMoreMenu = () => {
     RNAlert.alert(agent?.name ?? 'Agent Options', undefined, [
-      { text: 'Edit Details', onPress: () => router.push({ pathname: '/agents/[id]/edit', params: { id } }) },
+      { text: 'Edit Details', onPress: () => router.push({ pathname: '/agents/[id]/edit', params: { id } } as never) },
       { text: 'Delete agent', style: 'destructive', onPress: handleDelete },
       { text: 'Cancel', style: 'cancel' },
     ]);
@@ -337,7 +337,7 @@ export default function AgentDetailScreen() {
             <PillButton
               label="Edit"
               variant="secondary"
-              onPress={() => router.push({ pathname: '/agents/[id]/edit', params: { id } })}
+              onPress={() => router.push({ pathname: '/agents/[id]/edit', params: { id } } as never)}
               accessibilityLabel="Edit agent"
             />
             <RoundButton
@@ -390,7 +390,7 @@ export default function AgentDetailScreen() {
               router.push({ pathname: '/workspace/files', params: { agent_id: id } } as never);
             }}
             onOpenRun={(runId) => {
-              router.push({ pathname: '/run', params: { id: runId } });
+              router.push({ pathname: '/run', params: { id: runId } } as never);
             }}
           />
         ) : overviewError ? (

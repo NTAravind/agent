@@ -48,6 +48,21 @@ export function describeError(error: unknown, fallbackTitle = 'Something went wr
   const details = safeDetails(apiDetails || 'No additional details were provided.');
 
   if (status === 0 || /network request failed|failed to fetch|network error|offline/i.test(raw)) {
+    // Special handling for configuration errors that tell users how to fix it
+    if (/EXPO_PUBLIC_API_BASE_URL is not configured/i.test(raw)) {
+      return {
+        title: 'API not configured',
+        message: 'The app needs to connect to the agent service. Run with environment variables set, or use EAS build.',
+        details,
+      };
+    }
+    if (/API endpoint not configured or unreachable/i.test(raw)) {
+      return {
+        title: 'API not configured',
+        message: 'The app needs to connect to the agent service. Run with environment variables set, or use EAS build.',
+        details,
+      };
+    }
     return { title: 'Connection problem', message: 'Check your internet connection and try again.', details };
   }
   if (status === 401 || status === 403) {

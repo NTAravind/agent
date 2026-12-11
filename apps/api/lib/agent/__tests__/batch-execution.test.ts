@@ -7,6 +7,7 @@ import { approvalExecutionKey, approvalInputDigest } from "@/lib/approval-digest
 import type { ApprovalGateStore } from "@/lib/approval-gate";
 import { inMemoryToolEffectLedger } from "@/lib/approval-exec";
 import type { ApprovalRow } from "@/lib/approvals";
+import type { RunContextRow } from "@/lib/agent/runs";
 import {
   approvedCallsOf,
   type ApprovalBatchStore,
@@ -262,6 +263,18 @@ describe("the lead executes through the shared tool round (source)", () => {
 
 // --- The shared gate decides from the rows (behavioral) ---------------------
 
+const mockLoadContext = (): RunContextRow =>
+  ({
+    id: RUN,
+    user_id: USER,
+    status: "completed",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    agent_id: "agent-1",
+    input: null,
+    last_error: null,
+  } as unknown as RunContextRow);
+
 type GateFixture = {
   nodes: ReturnType<typeof makeToolNodes>;
   events: Array<{ type: string; payload: Record<string, unknown> }>;
@@ -310,6 +323,7 @@ function gateFixture(options: {
       events.push({ type, payload: payload ?? {} });
     },
     gateStore: store,
+    loadContext: mockLoadContext(),
     ...(options.ceiling !== undefined ? { ceiling: options.ceiling } : {}),
     ...(options.forbiddenTools ? { forbiddenTools: options.forbiddenTools } : {}),
   });
@@ -482,6 +496,7 @@ function execFixture(
       declarations: {},
     } as unknown as McpToolRuntime,
     effectLedger: () => ledger,
+    loadContext: mockLoadContext(),
     consume: async (approvalId) => {
       order.push(`consume:${approvalId}`);
       consumed.push(approvalId);

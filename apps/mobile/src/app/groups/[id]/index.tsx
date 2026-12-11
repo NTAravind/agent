@@ -357,7 +357,7 @@ export default function GroupChatScreen() {
                     <Pressable
                       onPress={() => {
                         setDetailsOpen(false);
-                        router.push({ pathname: '/agents/[id]', params: { id: member.agentId } });
+                        router.push({ pathname: '/agents/[id]', params: { id: member.agentId } } as never);
                       }}
                       accessibilityRole="button"
                       accessibilityLabel={`${member.agent.name}`}

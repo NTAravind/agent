@@ -217,6 +217,20 @@ export const MCPConnectResponseSchema = z.object({
 });
 export type MCPConnectResponse = z.infer<typeof MCPConnectResponseSchema>;
 
+// --- Permission Modes -------------------------------------------------------
+
+/**
+ * Permission mode for an agent — controls how the agent's tools are gated.
+ * - "take_over": Agent can use any tool without approval (dangerous, use sparingly)
+ * - "human": Normal approval flow (default for new agents)
+ * - "integration": For MCP tools without connections, show a connect prompt instead of asking for approval
+ */
+export const PermissionModeSchema = z.enum(["take_over", "human", "integration"]);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
+/** Default permission mode for new agents. */
+export const DEFAULT_PERMISSION_MODE: PermissionMode = "human";
+
 /**
  * POST /api/mcp/connections/:id/verify response — the re-checked status.
  * `authorizationUrl` is issued when the connection needs (re-)authorization

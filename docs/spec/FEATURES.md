@@ -88,6 +88,9 @@ All **$ / P3**. X API is paid. Hide behind a tool/MCP interface so it can be add
 | Agent run alerts | P1 | Expo push on top-level agent task success or failure; supervisor child runs are grouped under the parent alert |
 | Routines (chat-first scheduling) | P1 | Agent proposes a schedule, user confirms, result posts back into the agent's chat |
 | Agent groups & handoff | P1 | Dynamic groups are durable chats; members consult or hand off sequentially, with server-side membership, hop/token/depth guards, approval-gated child runs, visible handoff chips, and `@agent` entry routing. A group conversation is never an ordinary chat: `/api/chat` refuses it (409 `group_thread`) and the app routes it to the group screen (Phase 11) |
+| Work tasks + run sync | P1 | Durable work-task records behind runs (including routine/background/delegated work), reconciled from run lifecycle with server-owned status rules |
+| Approval inbox/batches | P1 | Pending approvals grouped into batch/single inbox entries; batch decisions are atomic, exact-arg bound, and idempotent |
+| Task workspace files | P1 | Feature-flagged per-task workspace (`ws_write/read/list`), end-of-run Review Files approval to keep/discard temp files into artifacts, owner-scoped file read/delete APIs |
 
 ## Free vs not free (summary)
 Free: chat, vision, docs, search (limited), memory, notes, approvals, multi-agent, agent groups, MCP, canvas, monitoring, skills, tasks/calendar, reminders, routines. Likely paid: video gen, realtime voice, X data, hosted browsers, high image-gen volume.

@@ -5,6 +5,7 @@ import { tool } from "ai";
 import { z } from "zod";
 
 import type { ApprovalGateStore } from "@/lib/approval-gate";
+import type { RunContextRow } from "@/lib/agent/runs";
 import { inMemoryToolEffectLedger } from "@/lib/approval-exec";
 import { declarationTools, makeToolNodes, toolsForStep } from "@/lib/agent/graph";
 import {
@@ -259,6 +260,18 @@ describe("a multi-round fixture with a mock MCP read", () => {
       expire: async () => {},
     };
 
+    const mockLoadContext = (): RunContextRow =>
+      ({
+        id: "run-1",
+        user_id: "user-1",
+        status: "completed",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        agent_id: "agent-1",
+        input: null,
+        last_error: null,
+      } as unknown as RunContextRow);
+
     const { toolGateNode, toolExecNode } = makeToolNodes({
       runId: "run-1",
       userId: "user-1",
@@ -268,6 +281,7 @@ describe("a multi-round fixture with a mock MCP read", () => {
       mcp,
       effectLedger: () => inMemoryToolEffectLedger(),
       consume: async () => true,
+      loadContext: mockLoadContext(),
     });
 
     const tools = allTools();

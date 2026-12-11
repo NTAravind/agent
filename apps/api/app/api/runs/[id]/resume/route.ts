@@ -1,7 +1,6 @@
 import { requireUser, toErrorResponse } from "@/lib/auth";
 import { loadRunForUser, runError } from "@/lib/agent/runs";
-import { inngest } from "@/lib/inngest/client";
-import { runResumed } from "@/lib/inngest/events";
+import { enqueueRunResume } from "@/lib/jobs";
 import { supabaseAdmin } from "@/lib/supabase/server";
 
 /**
@@ -32,7 +31,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       }
     }
 
-    await inngest.send(runResumed.create({ runId: id, userId: user.id }));
+    await enqueueRunResume({ runId: id, userId: user.id });
     return Response.json({ ok: true }, { status: 202 });
   } catch (error) {
     return toErrorResponse(error);

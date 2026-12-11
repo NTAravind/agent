@@ -32,6 +32,11 @@ function headersToObject(headers: HeadersInit | undefined): Record<string, strin
   return headers as Record<string, string>;
 }
 
+/** Checks if the API base URL is properly configured. */
+export function isApiConfigured(): boolean {
+  return Boolean(API_BASE_URL) && API_BASE_URL.length > 0;
+}
+
 /**
  * XHR-based streaming transport.
  *
@@ -54,6 +59,13 @@ export class XhrChatTransport<UI_MESSAGE extends UIMessage> implements ChatTrans
     messages: UI_MESSAGE[];
     abortSignal: AbortSignal | undefined;
   } & { headers?: HeadersInit; body?: object }): Promise<ReadableStream<UIMessageChunk>> {
+    if (!isApiConfigured()) {
+      throw new Error(
+        "EXPO_PUBLIC_API_BASE_URL is not configured. " +
+        "Run with `EXPO_PUBLIC_API_BASE_URL=https://agent-tau-taupe.vercel.app npx expo start` " +
+        "or use EAS build for preview/development builds."
+      );
+    }
     const token = await this.options.getToken();
     const requestHeaders: Record<string, string> = {
       "Content-Type": "application/json",
@@ -108,7 +120,13 @@ export class XhrChatTransport<UI_MESSAGE extends UIMessage> implements ChatTrans
                 if (xhr.status >= 200 && xhr.status < 300) {
                   controller.close();
                 } else {
-                  controller.error(new Error(`Chat request failed (${xhr.status})`));
+                  controller.error(new Error(
+                    xhr.status === 0
+                      ? "Chat request failed (0): API endpoint not configured or unreachable. " +
+                        "Run with `EXPO_PUBLIC_API_BASE_URL=https://agent-tau-taupe.vercel.app npx expo start` " +
+                        "or use EAS build for preview/development builds."
+                      : `Chat request failed (${xhr.status})`
+                  ));
                 }
               }
             }
